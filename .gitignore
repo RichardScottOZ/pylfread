@@ -11,8 +11,11 @@ dist/
 leapfrog_samples/_unpacked/
 leapfrog_samples/GNS_*.zip
 leapfrog_samples/Borealis_*.zip
+leapfrog_samples/3D_Sandstone_*.zip
+leapfrog_samples/An economic block model*.zip
 leapfrog_samples/cloncurry_iocg_2016/
 leapfrog_samples/legacy_wayback/
+leapfrog_samples/*.crdownload
 carved_zlib/
 exported/
 *.obj

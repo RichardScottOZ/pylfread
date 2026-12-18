@@ -27,6 +27,12 @@ Extracted directly from Geological Society SP453.4 with original Leapfrog RGB co
 
 ![PyVista 3D render of 2016 Cloncurry E1 Group IOCG lithology, faults, and Cu-Au-Fe grade shells](examples/figures/cloncurry_iocg_2016_pyvista.png)
 
+### WA GSWA Sandstone 3D Geology (`Leapfrog Geo 2021.1.3`, `.aproj v2`, `pickle_plus_arrays` & 3D Geophysical Voxel Grid)
+
+Decoded directly from `Sandstone_3D.aproj` (`ResultKey2`, pre-Parquet `pickle_plus_arrays` `.lfdata`, and `ExternalGocadGridBlock` `3D_geology` 237,952-voxel VPmg inversion grid — exported cleanly to both PyVista `ImageData` and GeoH5 `BlockModel`) via [`examples/render_sandstone_3d.py`](examples/render_sandstone_3d.py):
+
+![PyVista 3D render of WA GSWA Sandstone 3D crustal shear zones, greenstone belt, and VPmg geophysical inversion voxel grid](examples/figures/sandstone_3d_pyvista.png)
+
 ---
 
 ## 1. Format Triage & Version Lineage
@@ -37,11 +43,11 @@ Before writing custom parsers, separate already-solved formats from undocumented
 | :--- | :--- | :--- |
 | **`.msh`** | **Solved** | Leapfrog Binary Mesh. Already supported in open-source tools (**GemGIS**, **`leapfrogmshreader`**). Uses an ASCII/UTF-8 `[index]...[end]` header declaring arrays (`Location`, `Tri`), followed by raw binary arrays (typically starting at `end_of_[end] + 0x14`). |
 | **`.lfview`** | **Decoded** | Verified across **12 years (`LFView-3.0`, `11.0`, `14.0`, `18.0`, `21.0`; 2011–2023; Hydro, Geo & Geothermal)**: 256-byte big-endian header (`81 82 83 84`), zlib data table (raw `float32`/`float64` in v3.0; `float64` `shift` centroids in v11+, `uint8/16/24` triangles, `rgb`, multi-scene slideshows, paged strings, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
-| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`v2` & `v3`, `GI11` Geothermal & `LG10` Geo) linked via base32 `ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet` + PyTables HDF5/Blosc CArray) and `_tabledb/*.lfdb` SQLite databases. See [FORMATS.md](FORMATS.md). |
+| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`v2` & `v3`, `GI11` Geothermal & `LG10` Geo) linked via base32 `ResultKey2`/`ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet`, pre-Parquet `pickle_plus_arrays`, `buffer`, and PyTables HDF5/Blosc CArray), `ExternalGocadGridBlock` 3D voxel grids, and `_tabledb/*.lfdb` SQLite databases. See [FORMATS.md](FORMATS.md). |
 | **`.lfsc`** | **Documented (Encrypted)** | Legacy 2012–2015 ARANZ Scene (`%Leapfrog-1.2\x00\x00\x00` 16-byte header + 128-bit block-cipher encrypted payload). Flagged automatically by `lf_probe.py triage`. |
 | **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format (pre-2013). |
 | **`.lfm`** / **`.pl3`** | **Target** | Legacy Leapfrog Model File / 3D Point Data format. |
-| **`.aproj` (`v1`) / Block Models** | **Target** | Earlier `.aproj` v1 projects (pre-Parquet `.lfdata`) and mining block-model blocks. |
+| **`.aproj` (`v1`) / Native Block Models** | **Target** | Pre-2020 `.aproj` v1 projects and native mining regular/sub-blocked models (`BlockModelBlock`; imported 3D GOCAD voxel grids are already supported). |
 
 ### Release Eras
 Leapfrog has roughly **25+ major releases** across four eras, though underlying binary layouts changed far less frequently than version numbers:

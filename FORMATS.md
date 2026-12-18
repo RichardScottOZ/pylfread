@@ -6,6 +6,7 @@ This document records verified clean-room binary specifications derived from pub
 * **Geological Society SP453.4 — Cloncurry E1 Group IOCG (`2016-04-28`)** (`Leapfrog Geo 3.0.0`, **`LFView-11.0`**, 238 meshes)
 * **NZJGG Figshare — Taupo Volcanic Zone (`2017-09-13`)** (`Leapfrog Geothermal 3.3.1`, **`LFView-14.0`**)
 * **GNS Science NZ — Pukekohe 3D Model (`2022`)** (`Leapfrog Geo 5.1.0`, **`LFView-18.0`**, paired with GOCAD `.ts`)
+* **GSWA Western Australia — Sandstone 3D Geology (`2021–2024`)** (`Leapfrog Geo 2021.1.3`, `.aproj` v2, `ResultKey2`, pre-Parquet `pickle_plus_arrays` & `buffer` `.lfdata`, `ExternalGocadGridBlock` 3D VPmg inversion voxel grid)
 * **Borealis Canada — Bellemare 3D (`2021–2025`)** (`Leapfrog Geo 2021.2.3`, `.aproj` v3, `lfdata-1.0` + PyTables HDF5 `.lfdata`)
 * **DOE OpenEI GDR — BRIDGE Dixie Valley (`2023`)** (`Leapfrog Geothermal 2022.1.1`, `.aproj` v2 & v3, **`LFView-21.0`**, `lfdata-1.0`)
 
@@ -103,13 +104,15 @@ Each `data.data` blob contains **two back-to-back Python Pickle Protocol 4 strea
 > [!IMPORTANT]
 > Always inspect `.aproj` and `.lfdata` pickles using a **safe inert unpickler** (returning placeholder objects without importing or executing external code).
 
-### 2.3 Object Graph & `ResultKey3` → `.lfdata` Path Formula
+### 2.3 Object Graph & `ResultKey2` / `ResultKey3` → `.lfdata` Path Formula
 * `oid = 0`: `PersistentMapping({'__base__': OID(1)})`
 * `oid = 1`: `engine.project.LeapfrogProject` (`label`, `applicationKey`, `_blocks` → `PersistentMapping[block_id → Block]`, `extents`, etc.).
   * Observed `applicationKey` product codes: `'GI11'` = **Leapfrog Geothermal**, `'LG10'` = **Leapfrog Geo** (identical binary storage architecture).
 * Companion `.aproj_data/metadata.json` (present in Geo 2021.2+) stores CRS metadata (`coordinate_system`: `well_known_id`, `well_known_text`, `local_datum`, `unit`).
-* Each `Block` references an `engine.base.ResultStore` whose `_ResultStore__result_keys` maps logical names (e.g. `'mesh'`, `'interp'`, `'locations'`, `'desurveyor'`) to `common.resultdb.keys.ResultKey3(key=<uint64>, result_hash=<sha256_hex>)`.
-* The on-disk path inside `<Project>.aproj_data/` is computed directly from `key` (verified across Dixie Valley v2/v3 and Bellemare Geo with 0 misses):
+* Each `Block` references an `engine.base.ResultStore` whose `_ResultStore__result_keys` maps logical names (e.g. `'mesh'`, `'interp'`, `'locations'`, `'centroids'`, `'values'`, `'filter_array'`, `'desurveyor'`) to either:
+  * **`common.resultdb.ResultKey2(key=<uint64>)`** (Geo 2021.1.3, schema `v2`; integer key stored in constructor `args[0]`), or
+  * **`common.resultdb.keys.ResultKey3(key=<uint64>, result_hash=<sha256_hex>)`** (Geo 2021.2+ / Geothermal 2022.1+; integer key stored in `state['key']`).
+* Both `ResultKey2` and `ResultKey3` map to the exact same on-disk path inside `<Project>.aproj_data/` (verified across Sandstone 3D `260/260`, Dixie Valley `v2`/`v3`, and Bellemare Geo with 0 misses):
 
 ```python
 import base64, struct
@@ -129,15 +132,22 @@ Each `.lfdata` file stores one serialized calculation result behind a **64-byte 
 | :--- | ---: | :--- | :--- |
 | `0x00` | 8 | `bytes` | Magic bytes: `80 81 82 84 88 90 a0 c0` (`0x80 + 2^k` progression) |
 | `0x08` | 24 | `ascii` | Null-padded format version: `"lfdata-1.0\x00..."` |
-| `0x20` | 32 | `ascii` | Null-padded payload codec: `"pickle_plus_parquet\x00..."` |
-| `0x40` | EOF | `bytes` | Python Pickle Protocol 5 stream (`\x80\x05\x95...`) |
+| `0x20` | 32 | `ascii` | Null-padded payload codec: `"pickle_plus_parquet"`, `"pickle_plus_arrays"`, or `"buffer"` |
+| `0x40` | EOF | `bytes` | Payload stream (depends on codec — see below) |
 
-### 3.1 Embedded Payload Types
-* **Arrays (`common.resultdb._storage._load_array`):** First argument is a raw **Apache Parquet (`PAR1...PAR1`)** byte buffer (`parquet-cpp-arrow`) storing 1D (`value`) or 2D (`'0', '1', '2'`) columns, paired with target `(shape, dtype)`. Small/structured arrays may also use `numpy.core.numeric._frombuffer(raw_bytes, dtype, shape, order)`.
+### 3.1 Observed `lfdata-1.0` Codecs
+1. **`pickle_plus_parquet`** (*Geo 2021.2+ / Geothermal 2022.1+*): Python Pickle Protocol 5 stream at `0x40`. Large arrays are serialized via `common.resultdb._storage._load_array(parquet_bytes, shape, dtype)` containing raw **Apache Parquet (`PAR1...PAR1`)** buffers (`parquet-cpp-arrow`); small/structured arrays may also use `numpy.core.numeric._frombuffer(raw_bytes, dtype, shape, order)`.
+2. **`pickle_plus_arrays`** (*pre-Parquet, verified in Leapfrog Geo 2021.1.3 Sandstone 3D*): Python Pickle Protocol 3 stream at `0x40` referencing external arrays via Pickle persistent IDs `'array_0'`, `'array_1'`, ..., followed immediately by standard NumPy `.npy` (`\x93NUMPY`) streams each aligned to a **16-byte file offset boundary** (`pos = (pos + 15) & ~15`). Used for `FastRBF.objects.Mesh3`, raw `ndarray` grid/voxel buffers, and attribute arrays.
+3. **`buffer`** (*verified in Leapfrog Geo 2021.1.3*): Unwrapped raw binary payload starting directly at `0x40` (e.g. uncompressed RGB raster pixel buffers).
+
+### 3.2 Embedded Payload Types
 * **3D Meshes (`FastRBF.objects.Mesh3`):** State dict containing:
-  * `location`: `float64[N, 3]` world-space vertex coordinates (Parquet)
-  * `tri`: `int32[M, 3]` 0-based triangle vertex indices (Parquet)
+  * `location`: `float64[N, 3]` world-space vertex coordinates (Parquet or persistent `.npy`)
+  * `tri`: `int32[M, 3]` 0-based triangle vertex indices (Parquet or persistent `.npy`)
   * `attr`: `dict[str, FastRBF.objects.Attr3]` per-vertex/face attributes (e.g. `elevation`)
+* **3D Geophysical Voxel Grids (`ExternalGocadGridBlock` + `ExternalGocadGridValuesBlock`):**
+  * Parent block (`ExternalGocadGridBlock`) stores `centroids` (`float64[N, 3]`) in Fortran order (`X` fastest, then `Y`, then `Z` — matching VTK `ImageData` cell order directly; permute `(nx, ny, nz)` Fortran → `transpose(1, 0, 2)` C-order for GeoH5 `BlockModel`).
+  * Child value blocks (`ExternalGocadGridValuesBlock`, linked via `gocadGrid` OID) store packed `values` (`float64[M]`) plus a `filter_array` (`bool[N]`, with `filter_array.sum() == M`) masking active cells vs padding/air (`NaN`). Verified on Sandstone 3D `'3D_geology'` (`52 × 88 × 52 = 237,952` cells, `187,616` active VPmg density/susceptibility voxels).
 * **Implicit RBF Interpolants (`FastRBF.objects.Solution3`):** State dict containing `centres` (`float64[N, 3]`), `coeffs` (`float64[N + D]`), `polybase` (`float64[3]`), `datamin`, `datamax`, `basicfunc` (e.g. `'biharm'`), `degree` (e.g. `1`), `version` (`'FastRBF V 1.4.2'`).
   * For 3D biharmonic (`basicfunc='biharm'`, `degree=1`), the scalar field evaluates as:
     $$f(\mathbf{x}) = \sum_{i=1}^{N} w_i \|\mathbf{x} - \mathbf{c}_i\|_2 + p_0 + p_1(x - x_0) + p_2(y - y_0) + p_3(z - z_0)$$
@@ -145,14 +155,13 @@ Each `.lfdata` file stores one serialized calculation result behind a **64-byte 
   * Verified on `N Dixie` `50.0 °C` isosurface vertices: evaluates to **`50.008 – 50.467 °C`** (within `achievedacc = 0.217 °C`).
 * **Drillhole Desurveying (`_desurvey.Desurveyor`):** Structured NumPy buffers storing collar segments (`collar_id, is_linear, segment_start, segment_end`), depth knots (`depth, type, index`), circular arc segments (`centre, x_dir, y_dir, radius`), and linear segments (`start_location, direction`).
 * **Legends (`common.params.Legend`):** Category ID/name/RGB color maps (`common.params.Lithology`).
-* **Saved Scenes (`gaze-state-2.0\x00...`):** Nested Pickle Protocol 5 stream describing saved scene/camera state.
+* **Saved Scenes (`gaze-state-2.0\x00...`):** Nested Pickle stream describing saved scene/camera state.
 * **Spatial Acceleration Trees (`TriangleTreeBuffer` / `PanelTreeBuffer`):** Raw C++ binary spatial tree cache for fast 2D/3D ray/surface queries (not required to reconstruct geometry, since vertices/triangles live in `Mesh3`).
 
-### 3.2 Variant 2 — PyTables HDF5 + Blosc `.lfdata` (Observed in Leapfrog Geo 2021.2)
-Some tabular/polyline attribute blocks (`PolylineAttributesTableBlock`, `IDColumnBlock`, `meta.status`, `meta.valid_rows`) store `.lfdata` files as **raw HDF5 containers** (`89 48 44 46 0d 0a 1a 0a` starting at offset `0x0`, no 64-byte `lfdata-1.0` header) written by **PyTables** (`PYTABLES_FORMAT_VERSION`) with **Blosc-compressed `CARRAY`** datasets:
-* `/data` — column values (e.g. `int64`)
-* `/index` — 0-based row indices (`uint32`)
-* `/mask` — boolean null/invalid mask (`bool`)
+### 3.3 Variant 2 — PyTables HDF5 + Blosc `.lfdata` (Observed in Leapfrog Geo 2021.1–2021.2)
+Some tabular/polyline attribute blocks (`PolylineAttributesTableBlock`, `IDColumnBlock`, `meta.status`, `meta.valid_rows`) store `.lfdata` files as **raw HDF5 containers** (`89 48 44 46 0d 0a 1a 0a` starting at offset `0x0`, no 64-byte `lfdata-1.0` header) written by **PyTables** (`PYTABLES_FORMAT_VERSION`) with **Blosc-compressed `CARRAY`** datasets in two layouts:
+* **Masked numeric columns:** `/data` (column values, e.g. `int64`), `/index` (`uint32`), `/mask` (`bool`).
+* **Chunked string columns** (observed in Geo 2021.1.3): `/chunks` (`uint8` concatenated string bytes), `/index` (`uint32`), `/meta` (`(N, 6) uint64`).
 
 Readable directly with `tables.open_file(path, "r")` (or `lf_probe.py lfdata-info`).
 
@@ -195,5 +204,5 @@ Observed in pre-Geo/early-Geo ARANZ standalone scene samples (`2012_examplescene
 | :--- | :--- | :--- |
 | **Legacy `.ara`** | Pending sample | Acquire pre-2013 ARANZ Geo `.ara` mesh/point sample and triage |
 | **Legacy `.lfm` / `.pl3`** | Pending sample | Acquire legacy Leapfrog Model / 3D Point Data sample |
-| **Older `.aproj` (`version 1`)** | Pending sample | Check pre-Parquet / pre-HDF5 `.lfdata` codecs in 2013–2016 projects |
-| **Block Models (`BlockModelBlock`)** | Pending sample | Acquire public `.aproj` containing a mining regular/sub-blocked model |
+| **Older `.aproj` (`version 1`)** | Pending sample | Check pre-2020 `.aproj` v1 schemas (pre-`pickle_plus_arrays` codecs) |
+| **Native Mining Block Models (`BlockModelBlock` / Sub-Blocked)** | Pending sample | Decode native mining regular/sub-blocked models (note: GOCAD 3D voxel grids via `ExternalGocadGridBlock` are now decoded & exportable to PyVista `ImageData` and GeoH5 `BlockModel`) |

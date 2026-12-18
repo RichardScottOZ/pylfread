@@ -209,6 +209,130 @@ def _read_aproj_drillholes(aproj_path: Path) -> list[dict]:
     return datasets
 
 
+def _read_aproj_voxel_grids(aproj_path: Path) -> list[dict[str, Any]]:
+    """Read 3D voxel grids (ExternalGocadGridBlock + ExternalGocadGridValuesBlock) from .aproj."""
+    conn = sqlite3.connect(f"file:{aproj_path}?mode=ro", uri=True)
+    try:
+        objs = {oid: lf_probe._load_zodb_record(blob) for oid, blob in conn.execute("SELECT oid, data FROM data")}
+    finally:
+        conn.close()
+
+    proj_st = objs[1][1]
+    blocks_map = objs[proj_st["_blocks"][1]][1]["data"]
+    data_dir = aproj_path.with_name(aproj_path.name + "_data")
+
+    def _result_keys(b_st: dict) -> dict[str, Path]:
+        out: dict[str, Path] = {}
+        for v in b_st.values():
+            if isinstance(v, tuple) and len(v) >= 3 and v[0] == "OID" and "ResultStore" in repr(v[2]):
+                rs_st = objs[v[1]][1]
+                for rk_name, rk_obj in (rs_st.get("_ResultStore__result_keys") or {}).items():
+                    if isinstance(rk_obj, lf_probe._InertObj) and "ResultKey" in rk_obj._name:
+                        kv = rk_obj.state.get("key") if isinstance(rk_obj.state, dict) else (
+                            rk_obj.args[0] if rk_obj.args and isinstance(rk_obj.args[0], int) else None
+                        )
+                        if isinstance(kv, int):
+                            fpath = data_dir / lf_probe.result_key_to_relpath(kv)
+                            if fpath.exists():
+                                out[rk_name] = fpath
+                break
+        return out
+
+    grids_by_oid: dict[int, dict[str, Any]] = {}
+    val_blocks: list[tuple[dict, int]] = []
+
+    for bid, ref in sorted(blocks_map.items()):
+        if not (isinstance(ref, tuple) and ref[0] == "OID"):
+            continue
+        oid = ref[1]
+        b_cls, b_st = objs[oid]
+        if not isinstance(b_st, dict) or b_st.get("_deleted"):
+            continue
+        cls_name = b_cls.__name__.split(".")[-1] if isinstance(b_cls, type) else str(b_cls)
+        if cls_name == "ExternalGocadGridBlock":
+            rkeys = _result_keys(b_st)
+            if "centroids" not in rkeys:
+                continue
+            try:
+                _, _, centroids = lf_probe._load_lfdata_file(rkeys["centroids"])
+                centroids = lf_probe._extract_array_from_lfdata_node(centroids)
+            except Exception:
+                continue
+            if centroids is None or getattr(centroids, "ndim", 0) != 2 or centroids.shape[1] != 3:
+                continue
+            grids_by_oid[oid] = {
+                "name": b_st.get("label") or f"VoxelGrid_{bid}",
+                "centroids": np.asarray(centroids, dtype=np.float64),
+                "cell_data": {},
+            }
+        elif cls_name == "ExternalGocadGridValuesBlock":
+            parent_ref = b_st.get("gocadGrid")
+            if isinstance(parent_ref, tuple) and len(parent_ref) >= 2 and parent_ref[0] == "OID":
+                val_blocks.append((b_st, parent_ref[1]))
+
+    for b_st, parent_oid in val_blocks:
+        g = grids_by_oid.get(parent_oid)
+        if g is None:
+            continue
+        rkeys = _result_keys(b_st)
+        if "values" not in rkeys:
+            continue
+        try:
+            _, _, vals = lf_probe._load_lfdata_file(rkeys["values"])
+            vals = lf_probe._extract_array_from_lfdata_node(vals)
+        except Exception:
+            continue
+        if vals is None:
+            continue
+        vals = np.asarray(vals, dtype=np.float64)
+        n_cells = len(g["centroids"])
+        vlabel = b_st.get("label") or "values"
+        if "filter_array" in rkeys:
+            try:
+                _, _, filt = lf_probe._load_lfdata_file(rkeys["filter_array"])
+                filt = np.asarray(lf_probe._extract_array_from_lfdata_node(filt), dtype=bool)
+            except Exception:
+                filt = None
+            if filt is not None and len(filt) == n_cells and int(filt.sum()) == len(vals):
+                full = np.full(n_cells, np.nan, dtype=np.float64)
+                full[filt] = vals
+                g["cell_data"][vlabel] = full
+                continue
+        if len(vals) == n_cells:
+            g["cell_data"][vlabel] = vals
+
+    # Detect regular axis-aligned Fortran-ordered 3D grids
+    results: list[dict[str, Any]] = []
+    for g in grids_by_oid.values():
+        c = g["centroids"]
+        regular = None
+        ux = np.unique(np.round(c[:, 0], 4))
+        uy = np.unique(np.round(c[:, 1], 4))
+        uz = np.unique(np.round(c[:, 2], 4))
+        if len(ux) > 1 and len(uy) > 1 and len(uz) > 1 and len(ux) * len(uy) * len(uz) == len(c):
+            dx, dy, dz = np.diff(ux), np.diff(uy), np.diff(uz)
+            if (
+                np.allclose(dx, dx[0], atol=1e-2)
+                and np.allclose(dy, dy[0], atol=1e-2)
+                and np.allclose(dz, dz[0], atol=1e-2)
+            ):
+                U, V, Z = np.meshgrid(ux, uy, uz, indexing="ij")
+                expected = np.column_stack([U.ravel(order="F"), V.ravel(order="F"), Z.ravel(order="F")])
+                if np.allclose(c, expected, atol=1e-1):
+                    regular = {
+                        "shape": (len(ux), len(uy), len(uz)),
+                        "spacing": (float(dx[0]), float(dy[0]), float(dz[0])),
+                        "origin": (
+                            float(ux[0] - dx[0] / 2.0),
+                            float(uy[0] - dy[0] / 2.0),
+                            float(uz[0] - dz[0] / 2.0),
+                        ),
+                    }
+        g["regular"] = regular
+        results.append(g)
+    return results
+
+
 def _parse_msh_arrays(msh_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Parse vertices (N, 3) and triangles (M, 3) from a standard Leapfrog .msh file."""
     raw = msh_path.read_bytes()
@@ -335,11 +459,26 @@ def lfview_to_pyvista(lfview_path: str | Path):
 
 
 def aproj_to_pyvista(aproj_path: str | Path):
-    """Load all Mesh3 blocks from a Leapfrog .aproj + .aproj_data/ directly into a pyvista.MultiBlock."""
+    """Load Mesh3 surfaces and 3D voxel grids from a Leapfrog .aproj + .aproj_data/ into a pyvista.MultiBlock."""
     pv = _require_pyvista()
+    p = Path(aproj_path)
     mb = pv.MultiBlock()
-    for item in _iter_aproj_meshes(Path(aproj_path)):
+    for item in _iter_aproj_meshes(p):
         mb[item["name"]] = _make_pv_mesh(pv, item["verts"], item["faces"], item["point_data"])
+    for g in _read_aproj_voxel_grids(p):
+        reg = g["regular"]
+        if reg is not None:
+            nx, ny, nz = reg["shape"]
+            grid = pv.ImageData(
+                dimensions=(nx + 1, ny + 1, nz + 1),
+                spacing=reg["spacing"],
+                origin=reg["origin"],
+            )
+            for k, arr in g["cell_data"].items():
+                grid.cell_data[k] = _native_array(arr)
+            mb[f"VoxelGrid: {g['name']}"] = grid
+        else:
+            mb[f"VoxelGrid: {g['name']}"] = _make_pv_points(pv, g["centroids"], g["cell_data"])
     return mb
 
 
@@ -408,8 +547,8 @@ def _require_geoh5py():
     try:
         from geoh5py import Workspace
         from geoh5py.groups import ContainerGroup, DrillholeGroup
-        from geoh5py.objects import Curve, Drillhole, Points, Surface
-        return Workspace, ContainerGroup, DrillholeGroup, Surface, Curve, Points, Drillhole
+        from geoh5py.objects import BlockModel, Curve, Drillhole, Points, Surface
+        return Workspace, ContainerGroup, DrillholeGroup, Surface, Curve, Points, Drillhole, BlockModel
     except ImportError as exc:
         raise ImportError(
             "geoh5py is required for GeoH5 (.geoh5) export. Install with: pip install geoh5py"
@@ -428,7 +567,7 @@ def _attach_geoh5_vertex_data(entity: Any, point_data: dict[str, np.ndarray]) ->
 
 def lfview_to_geoh5(lfview_path: str | Path, out_geoh5: str | Path) -> Path:
     """Convert a Leapfrog Viewer (.lfview) scene into a Geoscience ANALYST .geoh5 workspace."""
-    Workspace, ContainerGroup, _, Surface, Curve, Points, _ = _require_geoh5py()
+    Workspace, ContainerGroup, _, Surface, Curve, Points, _, _ = _require_geoh5py()
     p = Path(lfview_path)
     out = Path(out_geoh5)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -482,7 +621,7 @@ def aproj_to_geoh5(
     while GeoH5 / Geoscience ANALYST uses negative-down (-90 = vertical down). Keep
     invert_dip=True (default) to match Geoscience ANALYST's convention.
     """
-    Workspace, ContainerGroup, DrillholeGroup, Surface, _, _, Drillhole = _require_geoh5py()
+    Workspace, ContainerGroup, DrillholeGroup, Surface, _, Points, Drillhole, BlockModel = _require_geoh5py()
     p = Path(aproj_path)
     out = Path(out_geoh5)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -492,6 +631,7 @@ def aproj_to_geoh5(
     _, proj_label, _, _, _, _ = lf_probe._inspect_aproj_blocks(p)
     n_surf = 0
     n_holes = 0
+    n_grids = 0
 
     with Workspace.create(out) as ws:
         grp_surf = ContainerGroup.create(ws, name=f"{proj_label}_Surfaces")
@@ -536,16 +676,45 @@ def aproj_to_geoh5(
                         })
                 n_holes += 1
 
+        voxel_grids = _read_aproj_voxel_grids(p)
+        if voxel_grids:
+            grp_grids = ContainerGroup.create(ws, name=f"{proj_label}_VoxelGrids")
+            for g in voxel_grids:
+                reg = g["regular"]
+                if reg is not None:
+                    nx, ny, nz = reg["shape"]
+                    dx, dy, dz = reg["spacing"]
+                    bm = BlockModel.create(
+                        ws,
+                        name=g["name"],
+                        parent=grp_grids,
+                        origin=list(reg["origin"]),
+                        u_cell_delimiters=np.arange(nx + 1, dtype=np.float64) * dx,
+                        v_cell_delimiters=np.arange(ny + 1, dtype=np.float64) * dy,
+                        z_cell_delimiters=np.arange(nz + 1, dtype=np.float64) * dz,
+                    )
+                    payload = {}
+                    for k, arr in g["cell_data"].items():
+                        # Permute Leapfrog Fortran (nx, ny, nz) -> GeoH5 BlockModel C (ny, nx, nz)
+                        gh5_vals = arr.reshape((nx, ny, nz), order="F").transpose(1, 0, 2).ravel(order="C")
+                        payload[k] = {"association": "CELL", "values": gh5_vals.astype(np.float32)}
+                    if payload:
+                        bm.add_data(payload)
+                else:
+                    pts = Points.create(ws, name=g["name"], parent=grp_grids, vertices=g["centroids"])
+                    _attach_geoh5_vertex_data(pts, g["cell_data"])
+                n_grids += 1
+
     print(
         f"=== GEOH5 EXPORT (.aproj): {p.name} ({proj_label}) -> {out} ===\n"
-        f"  Surfaces={n_surf}, Drillholes={n_holes}"
+        f"  Surfaces={n_surf}, Drillholes={n_holes}, VoxelGrids={n_grids}"
     )
     return out
 
 
 def msh_to_geoh5(msh_path: str | Path, out_geoh5: str | Path) -> Path:
     """Convert a Leapfrog binary .msh file into a GeoH5 (.geoh5) Surface."""
-    Workspace, _, _, Surface, _, _, _ = _require_geoh5py()
+    Workspace, _, _, Surface, _, _, _, _ = _require_geoh5py()
     p = Path(msh_path)
     out = Path(out_geoh5)
     out.parent.mkdir(parents=True, exist_ok=True)

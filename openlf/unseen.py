@@ -42,7 +42,7 @@ KNOWN_LFVIEW_GEOM_TAGS = {
 
 KNOWN_APROJ_VERSIONS = {2, 3}
 KNOWN_APROJ_APPKEYS = {"GI11", "LG10"}
-KNOWN_LFDATA_CODECS = {"pickle_plus_parquet", "pytables_blosc_carray"}
+KNOWN_LFDATA_CODECS = {"pickle_plus_parquet", "pickle_plus_arrays", "buffer", "pytables_blosc_carray"}
 KNOWN_LFDATA_ROOT_TYPES = {
     "FastRBF.objects.Mesh3",
     "FastRBF.objects.Solution3",
@@ -53,6 +53,7 @@ KNOWN_LFDATA_ROOT_TYPES = {
     "lfio.feflow_io.feflow_grid.FeflowProblem",
     "section_stuff.sections.save_and_load.states.SectionState",
     "numpy.core.numeric._frombuffer",
+    "ndarray",
     "bytes",
     "tuple",
     "list",

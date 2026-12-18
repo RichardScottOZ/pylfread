@@ -157,3 +157,36 @@ def test_optional_bellemare_hdf5_lfdata():
     ds = lfd.read_hdf5()
     assert {"data", "index", "mask"}.issubset(ds.keys())
     assert scan_unseen(ap)["unseen"] == {}
+
+
+def test_optional_sandstone_pickle_plus_arrays_and_voxel_grid(tmp_path: Path):
+    ap = UNPACKED / "sandstone_leapfrog/Sandstone_3D.aproj"
+    if not ap.exists():
+        pytest.skip("Optional GSWA Sandstone 3D sample not downloaded")
+    proj = AProj(ap)
+    assert proj.schema_version == 2
+    assert proj.app_key == "LG10"
+    assert scan_unseen(ap)["unseen"] == {}
+
+    grids = proj.voxel_grids()
+    assert len(grids) == 1
+    g = grids[0]
+    assert g["name"] == "3D_geology"
+    assert g["regular"]["shape"] == (52, 88, 52)
+    assert {"VPmg_density", "VPmg_susceptibility"}.issubset(g["cell_data"].keys())
+    assert int(np.isfinite(g["cell_data"]["VPmg_density"]).sum()) == 187616
+
+    pv = pytest.importorskip("pyvista")
+    mb = proj.to_pyvista()
+    assert len(mb) == 70  # 69 surfaces + 1 ImageData voxel grid
+    vg = mb["VoxelGrid: 3D_geology"]
+    assert isinstance(vg, pv.ImageData)
+    assert vg.n_cells == 237952
+
+    geoh5py = pytest.importorskip("geoh5py")
+    from geoh5py.objects import BlockModel
+    g5 = proj.to_geoh5(tmp_path / "sandstone_3d.geoh5")
+    with geoh5py.Workspace(g5) as ws:
+        bms = [o for o in ws.objects if isinstance(o, BlockModel)]
+        assert len(bms) == 1
+        assert bms[0].shape == (52, 88, 52)

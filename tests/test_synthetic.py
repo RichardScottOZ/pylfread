@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import pickle
 import struct
 import zlib
 from pathlib import Path
@@ -12,7 +14,7 @@ import pytest
 
 import lf_convert
 import lf_probe
-from openlf import LFView, MSH, scan_unseen
+from openlf import LFData, LFView, MSH, scan_unseen
 
 
 def _build_synthetic_lfview(
@@ -230,3 +232,60 @@ def test_lfsc_detection_and_unseen_privacy(tmp_path: Path):
     rep_json = json.dumps(scan_unseen(secret_lfv))
     for canary in ("TOP_SECRET_GOLD_MINE", "CONFIDENTIAL_AU_ZONE_77", "SECRET_SCENE_ALPHA", "400000", "4370000"):
         assert canary not in rep_json, f"Privacy leak detected: {canary!r} appeared in unseen report!"
+
+
+def test_synthetic_lfdata_pickle_plus_arrays_and_buffer(tmp_path: Path):
+    """Test lfdata-1.0 'pickle_plus_arrays' (16-byte aligned trailing .npy streams) and 'buffer' codecs."""
+    magic = b"\x80\x81\x82\x84\x88\x90\xa0\xc0"
+
+    # 1. Synthetic 'buffer' codec .lfdata
+    hdr_buf = magic + b"lfdata-1.0".ljust(24, b"\x00") + b"buffer".ljust(32, b"\x00")
+    payload = b"\x01\x02\x03\x04RGBA_PIXEL_BYTES"
+    buf_path = tmp_path / "syn_buf.lfdata"
+    buf_path.write_bytes(hdr_buf + payload)
+
+    lfd_buf = LFData(buf_path)
+    assert lfd_buf.version == "lfdata-1.0"
+    assert lfd_buf.codec == "buffer"
+    assert lfd_buf.root_type == "bytes"
+    assert lfd_buf._obj == payload
+    assert scan_unseen(buf_path)["unseen"] == {}
+
+    # 2. Synthetic 'pickle_plus_arrays' .lfdata with two persistent NumPy arrays
+    arr0 = np.array([[10.0, 20.0, 30.0], [11.0, 20.0, 31.0], [10.0, 21.0, 32.0]], dtype=np.float64)
+    arr1 = np.array([[0, 1, 2]], dtype=np.int32)
+
+    class _ArrayRef:
+        def __init__(self, key: str):
+            self.key = key
+
+    class _ArrayPickler(pickle.Pickler):
+        def persistent_id(self, obj):
+            if isinstance(obj, _ArrayRef):
+                return obj.key
+            return None
+
+    pkl_io = io.BytesIO()
+    _ArrayPickler(pkl_io, protocol=3).dump({"location": _ArrayRef("array_0"), "tri": _ArrayRef("array_1")})
+    pkl_bytes = pkl_io.getvalue()
+
+    hdr_pa = magic + b"lfdata-1.0".ljust(24, b"\x00") + b"pickle_plus_arrays".ljust(32, b"\x00")
+    out = bytearray(hdr_pa)
+    out.extend(pkl_bytes)
+    for arr in (arr0, arr1):
+        rem = len(out) % 16
+        if rem:
+            out.extend(b"\x00" * (16 - rem))
+        abio = io.BytesIO()
+        np.save(abio, arr, allow_pickle=False)
+        out.extend(abio.getvalue())
+
+    pa_path = tmp_path / "syn_pa.lfdata"
+    pa_path.write_bytes(bytes(out))
+
+    lfd_pa = LFData(pa_path)
+    assert lfd_pa.version == "lfdata-1.0"
+    assert lfd_pa.codec == "pickle_plus_arrays"
+    assert np.array_equal(lfd_pa._obj["location"], arr0)
+    assert np.array_equal(lfd_pa._obj["tri"], arr1)
+    assert scan_unseen(pa_path)["unseen"] == {}

@@ -726,14 +726,67 @@ def _load_lfdata_file(path: Path) -> tuple[str, str, object]:
         raise ValueError(f"{path.name}: unexpected .lfdata magic {raw[:8].hex()}")
     version = raw[8:32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
     codec = raw[32:64].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-    obj = _InertUnpickler(io.BytesIO(raw[64:])).load()
+    if codec == "buffer":
+        return version, codec, raw[64:]
+    bio = io.BytesIO(raw[64:])
+    obj = _InertUnpickler(bio).load()
+    if codec == "pickle_plus_arrays":
+        import numpy as np
+        pos = 64 + bio.tell()
+        arrays: dict[str, object] = {}
+        arr_idx = 0
+        while pos < len(raw):
+            rem = pos % 16
+            if rem != 0:
+                pos += (16 - rem)
+            if pos >= len(raw):
+                break
+            if raw[pos : pos + 6] != b"\x93NUMPY":
+                nxt = raw.find(b"\x93NUMPY", pos)
+                if nxt == -1:
+                    break
+                pos = nxt
+            abio = io.BytesIO(raw[pos:])
+            arrays[f"array_{arr_idx}"] = np.load(abio, allow_pickle=False)
+            arr_idx += 1
+            pos += abio.tell()
+        obj = _resolve_persistent_arrays(obj, arrays)
     return version, codec, obj
 
 
+def _resolve_persistent_arrays(obj, arrays: dict[str, object], _seen: set[int] | None = None):
+    """Replace ('PERSISTENT_ID', 'array_N') placeholders in pickle_plus_arrays objects with loaded NumPy arrays."""
+    if _seen is None:
+        _seen = set()
+    if isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "PERSISTENT_ID" and isinstance(obj[1], str) and obj[1] in arrays:
+        return arrays[obj[1]]
+    oid = id(obj)
+    if oid in _seen:
+        return obj
+    if isinstance(obj, _InertObj):
+        _seen.add(oid)
+        if obj.state is not None:
+            obj.state = _resolve_persistent_arrays(obj.state, arrays, _seen)
+        if obj.args:
+            obj.args = tuple(_resolve_persistent_arrays(a, arrays, _seen) for a in obj.args)
+        return obj
+    if isinstance(obj, dict):
+        _seen.add(oid)
+        return {k: _resolve_persistent_arrays(v, arrays, _seen) for k, v in obj.items()}
+    if isinstance(obj, list):
+        _seen.add(oid)
+        return [_resolve_persistent_arrays(x, arrays, _seen) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_resolve_persistent_arrays(x, arrays, _seen) for x in obj)
+    return obj
+
+
 def _extract_array_from_lfdata_node(node):
-    """Convert a _load_array (Parquet) or _frombuffer node to a NumPy array."""
+    """Convert a _load_array (Parquet), _frombuffer, or resolved NumPy array node to a NumPy array."""
     import numpy as np
 
+    if isinstance(node, np.ndarray):
+        return node
     if isinstance(node, _InertObj) and node._name == "_load_array":
         import pyarrow.parquet as pq
         tbl = pq.read_table(io.BytesIO(bytes(node.args[0])))
@@ -1198,8 +1251,12 @@ def _inspect_aproj_blocks(aproj_path: Path):
         if rs_ref is not None:
             rs_st = objs[rs_ref[1]][1]
             for rk_name, rk_obj in (rs_st.get("_ResultStore__result_keys") or {}).items():
-                if isinstance(rk_obj, _InertObj) and "ResultKey" in rk_obj._name and isinstance(rk_obj.state, dict):
-                    key_val = rk_obj.state.get("key")
+                if isinstance(rk_obj, _InertObj) and "ResultKey" in rk_obj._name:
+                    key_val = None
+                    if isinstance(rk_obj.state, dict):
+                        key_val = rk_obj.state.get("key")
+                    elif rk_obj.args and isinstance(rk_obj.args[0], int):
+                        key_val = rk_obj.args[0]
                     if isinstance(key_val, int):
                         rel = result_key_to_relpath(key_val)
                         lf_entries.append((rk_name, key_val, rel, (data_dir / rel).exists()))
@@ -1343,6 +1400,9 @@ def lfdata_info(path: Path) -> None:
         arr = _extract_array_from_lfdata_node(obj)
         if arr is not None:
             print(f"  Array: shape={arr.shape} dtype={arr.dtype} sample={arr[:3].tolist()}")
+    elif hasattr(obj, "shape") and hasattr(obj, "dtype"):
+        sample = obj.ravel()[:5].tolist() if obj.size else []
+        print(f"  Array: shape={obj.shape} dtype={obj.dtype} sample={sample}")
     elif isinstance(obj, bytes):
         print(f"  Raw bytes: len={len(obj):,} head={obj[:40]!r}")
 
