@@ -10,6 +10,11 @@ Subcommands:
   hunt-dir      Batch-scan a directory of carved files for a coordinate
   diff          Byte-level diff of two witness files
   msh2obj       Parse a standard Leapfrog binary .msh into Wavefront .obj
+  lfview-info   Inspect header, data-table, and scene shapes of a .lfview file
+  lfview-export Export meshes (.obj), points (.ply), lines (.obj), and images from .lfview
+  aproj-info    Safely inspect .aproj (SQLite/ZODB) blocks and resolved .lfdata paths
+  aproj-export  Export Mesh3 .lfdata blocks (.obj) and _tabledb/*.lfdb tables (.csv)
+  lfdata-info   Safely inspect a .lfdata (lfdata-1.0 / pickle_plus_parquet) file
   carve-zlib    Carve and decompress embedded zlib streams
   dump-sqlite   Dump schemas from standalone or embedded SQLite 3 databases
   raw-to-ply    Dump packed float64/float32 XYZ triplets from a byte offset to .ply
@@ -17,22 +22,30 @@ Subcommands:
 """
 
 import argparse
+import base64
+import csv
+import io
 import math
+import pickle
 import re
 import sqlite3
 import struct
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections import Counter
 from pathlib import Path
 
-TARGET_EXTS = {".lfview", ".lfvi", ".msh", ".lfproj", ".lfm", ".ara"}
+TARGET_EXTS = {".lfview", ".lfvi", ".msh", ".lfproj", ".aproj", ".lfdb", ".lfdata", ".lfm", ".ara", ".pl3"}
 
 MAGIC_SIGNATURES = {
+    b"\x81\x82\x83\x84LFView": "Leapfrog Viewer (.lfview)",
+    b"\x80\x81\x82\x84\x88\x90\xa0\xc0lfdata": "Leapfrog Result Blob (.lfdata)",
     b"PK\x03\x04": "ZIP archive",
     b"SQLite format 3\x00": "SQLite 3 database",
     b"\x89HDF\r\n\x1a\n": "HDF5 container",
+    b"PAR1": "Apache Parquet",
     b"\x1f\x8b\x08": "GZIP stream",
     b"BZh": "BZIP2 stream",
     b"\xfd7zXZ\x00": "XZ stream",
@@ -40,7 +53,9 @@ MAGIC_SIGNATURES = {
 }
 
 SERIALIZATION_HINTS = [
-    (rb"[index]", "Leapfrog [index] block"),
+    (rb"\[index\]", "Leapfrog [index] block"),
+    (rb"pickle_plus_parquet", "Leapfrog pickle+parquet codec"),
+    (rb"PAR1", "Apache Parquet payload"),
     (rb"\x80[\x02-\x05]", "Possible Python pickle"),
     (rb"serialization::archive", "Boost serialization"),
     (rb"<\?xml", "XML payload"),
@@ -613,7 +628,474 @@ def index_hunt(
 
 
 # ---------------------------------------------------------------------------
-# 5. CLI Entrypoint
+# 5. Clean-Room Parsers: .lfview, .aproj (ZODB), .lfdata (pickle+parquet)
+# ---------------------------------------------------------------------------
+
+def _sanitize_filename(name: str, fallback: str = "unnamed") -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("._-")
+    return clean[:80] or fallback
+
+
+class _InertObj:
+    """Inert placeholder created by _InertUnpickler (never imports or executes target classes)."""
+    _module = ""
+    _name = ""
+
+    def __new__(cls, *args, **kwargs):
+        inst = super().__new__(cls)
+        inst.args = args
+        inst.kwargs = kwargs
+        inst.state = None
+        inst.items = []
+        inst.dict_items = {}
+        return inst
+
+    def __setstate__(self, state):
+        self.state = state
+
+    def append(self, item):
+        self.items.append(item)
+
+    def extend(self, items):
+        self.items.extend(items)
+
+    def __setitem__(self, k, v):
+        self.dict_items[k] = v
+
+    def __repr__(self) -> str:
+        return f"<{self._module}.{self._name}>"
+
+
+_INERT_TYPES: dict[tuple[str, str], type] = {}
+
+
+def _get_inert_type(module: str, name: str) -> type:
+    key = (module, name)
+    if key not in _INERT_TYPES:
+        _INERT_TYPES[key] = type(f"{module}.{name}", (_InertObj,), {"_module": module, "_name": name})
+    return _INERT_TYPES[key]
+
+
+class _InertUnpickler(pickle.Unpickler):
+    """Safe unpickler for inspecting ZODB (.aproj) and .lfdata without executing arbitrary code."""
+
+    def find_class(self, module: str, name: str):
+        if module == "builtins" and name in ("set", "frozenset", "slice", "complex", "bytearray", "bytes", "object"):
+            import builtins
+            return getattr(builtins, name)
+        if module == "collections" and name == "OrderedDict":
+            from collections import OrderedDict
+            return OrderedDict
+        if module == "codecs" and name == "encode":
+            import codecs
+            return codecs.encode
+        if module == "copyreg" and name == "_reconstructor":
+            def _reconstructor(cls, base, state):
+                inst = cls()
+                inst.args = (base, state)
+                return inst
+            return _reconstructor
+        return _get_inert_type(module, name)
+
+    def persistent_load(self, pid):
+        if isinstance(pid, tuple) and len(pid) == 2 and isinstance(pid[0], bytes) and len(pid[0]) == 8:
+            return ("OID", int.from_bytes(pid[0], "big"), pid[1])
+        if isinstance(pid, bytes) and len(pid) == 8:
+            return ("OID", int.from_bytes(pid, "big"))
+        return ("PERSISTENT_ID", pid)
+
+
+def _load_zodb_record(blob: bytes):
+    bio = io.BytesIO(blob)
+    u = _InertUnpickler(bio)
+    cls_part = u.load()
+    state_part = u.load() if bio.tell() < len(blob) else None
+    return cls_part, state_part
+
+
+def result_key_to_relpath(key_int: int) -> str:
+    b32 = base64.b32encode(struct.pack("<Q", key_int)).decode("ascii").rstrip("=").lower()
+    return f"{b32[0]}/{b32[1:]}.lfdata"
+
+
+def _load_lfdata_file(path: Path) -> tuple[str, str, object]:
+    raw = path.read_bytes()
+    if not raw.startswith(b"\x80\x81\x82\x84\x88\x90\xa0\xc0"):
+        raise ValueError(f"{path.name}: unexpected .lfdata magic {raw[:8].hex()}")
+    version = raw[8:32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    codec = raw[32:64].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    obj = _InertUnpickler(io.BytesIO(raw[64:])).load()
+    return version, codec, obj
+
+
+def _extract_array_from_lfdata_node(node):
+    """Convert a _load_array (Parquet) or _frombuffer node to a NumPy array."""
+    import numpy as np
+
+    if isinstance(node, _InertObj) and node._name == "_load_array":
+        import pyarrow.parquet as pq
+        tbl = pq.read_table(io.BytesIO(bytes(node.args[0])))
+        cols = [tbl.column(i).to_numpy() for i in range(tbl.num_columns)]
+        return np.column_stack(cols) if len(cols) > 1 else cols[0]
+    if isinstance(node, _InertObj) and node._name == "_frombuffer":
+        buf = bytes(node.args[0])
+        dtype_node = node.args[1]
+        shape = node.args[2]
+        dt_code = dtype_node.args[0] if isinstance(dtype_node, _InertObj) and dtype_node.args else "f8"
+        if isinstance(dt_code, str) and not dt_code.startswith("V"):
+            endian = "<"
+            if isinstance(dtype_node.state, tuple) and len(dtype_node.state) > 1 and dtype_node.state[1] in ("<", ">", "|"):
+                endian = dtype_node.state[1]
+            return np.frombuffer(buf, dtype=np.dtype(endian + dt_code if endian != "|" else dt_code)).reshape(shape)
+    return None
+
+
+class LFViewArchive:
+    """Clean-room reader for Leapfrog Viewer (.lfview) files (verified on LFView-21.0)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.raw = path.read_bytes()
+        if not self.raw.startswith(b"\x81\x82\x83\x84LFView"):
+            raise ValueError(f"{path.name}: not an LFView file (magic={self.raw[:16]!r})")
+        self.banner = self.raw[4:24].split(b"\r", 1)[0].decode("ascii", errors="replace").strip()
+        self.flags, self.data_off, self.data_len, self.xml_off, self.xml_len = struct.unpack_from(">QQQQQ", self.raw, 0x18)
+        self.status = self.raw[0x40:0x100].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        self.root = ET.fromstring(self.raw[self.xml_off : self.xml_off + self.xml_len])
+        self.version = self.root.attrib.get("version", "?")
+        self.dt = self.root.find("data-table")
+        self.compression = self.dt.attrib.get("compression", "none") if self.dt is not None else "none"
+        self.dt_index = {el.attrib["id"]: el for el in self.dt if "id" in el.attrib} if self.dt is not None else {}
+
+    def read_raw_entry(self, entry_id: str) -> bytes:
+        el = self.dt_index[entry_id]
+        off = int(el.attrib["offset"])
+        length = int(el.attrib["length"])
+        chunk = self.raw[self.data_off + off : self.data_off + off + length]
+        if self.compression == "zlib" and el.tag != "pixels-data":
+            return zlib.decompress(chunk)
+        return chunk
+
+    def read_array(self, entry_id: str):
+        import numpy as np
+
+        el = self.dt_index[entry_id]
+        buf = self.read_raw_entry(entry_id)
+        dtype = el.attrib["datatype"]
+        n = int(el.attrib["n-elements"])
+        if dtype == "uint24":
+            ncols = len(buf) // (n * 3)
+            b = np.frombuffer(buf, dtype=np.uint8).reshape(n * ncols, 3)
+            vals = (b[:, 0].astype(np.uint32) << 16) | (b[:, 1].astype(np.uint32) << 8) | b[:, 2].astype(np.uint32)
+            arr = vals.reshape((n, ncols) if ncols > 1 else (n,))
+        else:
+            np_dt = {
+                "float32": ">f4", "float64": ">f8",
+                "uint8": ">u1", "uint16": ">u2", "uint32": ">u4",
+                "int8": ">i1", "int16": ">i2", "int32": ">i4",
+            }[dtype]
+            arr = np.frombuffer(buf, dtype=np_dt)
+            ncols = len(arr) // n
+            arr = arr.reshape((n, ncols) if ncols > 1 else (n,))
+        if "shift" in el.attrib:
+            shift = np.array([float(x) for x in el.attrib["shift"].split()], dtype=np.float64)
+            arr = arr.astype(np.float64) + shift
+        return arr
+
+    def read_paged_strings(self, entry_id: str) -> list[str]:
+        el = self.dt_index[entry_id]
+        off = int(el.attrib["offset"])
+        length = int(el.attrib["length"])
+        page_lens = self.read_array(el.find("page-lengths/array").attrib["idref"])
+        blob = self.raw[self.data_off + off : self.data_off + off + length]
+        strings: list[str] = []
+        pos = 0
+        for plen in page_lens:
+            page_raw = blob[pos : pos + int(plen)]
+            pos += int(plen)
+            page_dec = zlib.decompress(page_raw) if self.compression == "zlib" else page_raw
+            parts = page_dec.split(b"\x00")
+            if parts and parts[-1] == b"":
+                parts = parts[:-1]
+            strings.extend(s.decode("utf-8", errors="replace") for s in parts)
+        return strings
+
+
+def _write_obj_mesh(out_path: Path, verts, faces) -> None:
+    with out_path.open("w", encoding="utf-8") as f:
+        for v in verts:
+            f.write(f"v {v[0]} {v[1]} {v[2]}\n")
+        for tri in faces:
+            f.write(f"f {int(tri[0]) + 1} {int(tri[1]) + 1} {int(tri[2]) + 1}\n")
+
+
+def _write_obj_lines(out_path: Path, verts, segs) -> None:
+    with out_path.open("w", encoding="utf-8") as f:
+        for v in verts:
+            f.write(f"v {v[0]} {v[1]} {v[2]}\n")
+        for s in segs:
+            f.write(f"l {int(s[0]) + 1} {int(s[1]) + 1}\n")
+
+
+def _write_ply_points(out_path: Path, verts) -> None:
+    with out_path.open("w", encoding="utf-8") as f:
+        f.write("ply\nformat ascii 1.0\n")
+        f.write(f"element vertex {len(verts)}\n")
+        f.write("property double x\nproperty double y\nproperty double z\nend_header\n")
+        for v in verts:
+            f.write(f"{v[0]} {v[1]} {v[2]}\n")
+
+
+def lfview_info(path: Path) -> None:
+    lfv = LFViewArchive(path)
+    print(f"=== LFVIEW INFO: {path.name} ({len(lfv.raw):,} bytes) ===")
+    print(f"  Banner: {lfv.banner} | XML version: {lfv.version} | Status: {lfv.status}")
+    print(f"  Data table: 0x{lfv.data_off:X}..0x{lfv.data_off + lfv.data_len:X} ({lfv.data_len:,} B, compression={lfv.compression})")
+    print(f"  XML region: 0x{lfv.xml_off:X}..0x{lfv.xml_off + lfv.xml_len:X} ({lfv.xml_len:,} B)")
+    head = lfv.root.find("head")
+    if head is not None:
+        for meta in head.findall("meta"):
+            print(f"  Meta [{meta.attrib.get('name')}]: {meta.attrib.get('content')}")
+    if lfv.dt is not None:
+        counts = Counter(el.tag for el in lfv.dt)
+        print("  Data-table entries:", ", ".join(f"{k}={v}" for k, v in counts.most_common()))
+
+    scene = lfv.root.find("scene")
+    if scene is not None:
+        print(f"\n  Scene: {scene.findtext('name')!r}")
+        bbox = scene.find("bbox")
+        if bbox is not None:
+            print(f"  BBox : min=[{bbox.findtext('min')}]  max=[{bbox.findtext('max')}]")
+        shapes = scene.findall("shape")
+        print(f"  Shapes ({len(shapes)}):")
+        for idx, sh in enumerate(shapes):
+            name_el = sh.find("name")
+            nm = "".join(name_el.itertext()).strip() if name_el is not None else "(unnamed)"
+            geoms = [c for c in sh if c.tag in ("mesh", "points", "lines", "slicer-preset", "grid", "volume")]
+            parts = []
+            for g in geoms:
+                loc = g.find("locations/array")
+                fac = g.find("faces/array")
+                seg = g.find("segments/array")
+                tag_info = g.tag
+                if loc is not None:
+                    n_v = lfv.dt_index[loc.attrib["idref"]].attrib.get("n-elements")
+                    tag_info += f"(verts={int(n_v):,}"
+                    if fac is not None:
+                        n_f = lfv.dt_index[fac.attrib["idref"]].attrib.get("n-elements")
+                        tag_info += f", tris={int(n_f):,}"
+                    if seg is not None:
+                        n_s = lfv.dt_index[seg.attrib["idref"]].attrib.get("n-elements")
+                        tag_info += f", segs={int(n_s):,}"
+                    tag_info += ")"
+                parts.append(tag_info)
+            print(f"    [{idx:02d}] {nm:42s} | {', '.join(parts)}")
+
+
+def lfview_export(path: Path, out_dir: Path, include_images: bool = False) -> None:
+    lfv = LFViewArchive(path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scene = lfv.root.find("scene")
+    exported = 0
+    print(f"=== LFVIEW EXPORT: {path.name} -> {out_dir} ===")
+    if scene is not None:
+        for idx, sh in enumerate(scene.findall("shape")):
+            name_el = sh.find("name")
+            nm = "".join(name_el.itertext()).strip() if name_el is not None else f"shape_{idx:02d}"
+            slug = f"{idx:02d}_{_sanitize_filename(nm)}"
+            for g in sh:
+                if g.tag == "mesh":
+                    loc = g.find("locations/array")
+                    fac = g.find("faces/array")
+                    if loc is not None and fac is not None:
+                        verts = lfv.read_array(loc.attrib["idref"])
+                        faces = lfv.read_array(fac.attrib["idref"])
+                        out_p = out_dir / f"{slug}.obj"
+                        _write_obj_mesh(out_p, verts, faces)
+                        print(f"  [MESH  ] {out_p.name} ({len(verts):,} verts, {len(faces):,} tris)")
+                        exported += 1
+                elif g.tag == "points":
+                    loc = g.find("locations/array")
+                    if loc is not None:
+                        verts = lfv.read_array(loc.attrib["idref"])
+                        out_p = out_dir / f"{slug}.ply"
+                        _write_ply_points(out_p, verts)
+                        print(f"  [POINTS] {out_p.name} ({len(verts):,} pts)")
+                        exported += 1
+                elif g.tag == "lines":
+                    loc = g.find("locations/array")
+                    seg = g.find("segments/array")
+                    if loc is not None and seg is not None:
+                        verts = lfv.read_array(loc.attrib["idref"])
+                        segs = lfv.read_array(seg.attrib["idref"])
+                        out_p = out_dir / f"{slug}_lines.obj"
+                        _write_obj_lines(out_p, verts, segs)
+                        print(f"  [LINES ] {out_p.name} ({len(verts):,} verts, {len(segs):,} segs)")
+                        exported += 1
+    if include_images and lfv.dt is not None:
+        img_dir = out_dir / "images"
+        img_dir.mkdir(exist_ok=True)
+        for el in lfv.dt.findall("pixels-data"):
+            eid = el.attrib["id"]
+            ext = el.attrib.get("encoding", "bin")
+            data = lfv.read_raw_entry(eid)
+            out_img = img_dir / f"{_sanitize_filename(eid)}.{ext}"
+            out_img.write_bytes(data)
+            exported += 1
+        print(f"  [IMAGES] Saved {len(lfv.dt.findall('pixels-data'))} image(s) to {img_dir}")
+    print(f"Done. Exported {exported} item(s).")
+
+
+def _inspect_aproj_blocks(aproj_path: Path):
+    conn = sqlite3.connect(f"file:{aproj_path}?mode=ro", uri=True)
+    try:
+        ver_row = conn.execute("SELECT version FROM version LIMIT 1").fetchone()
+        version = ver_row[0] if ver_row else None
+        objs = {oid: _load_zodb_record(blob) for oid, blob in conn.execute("SELECT oid, data FROM data")}
+    finally:
+        conn.close()
+
+    proj_st = objs[1][1]
+    proj_label = proj_st.get("label", aproj_path.stem)
+    app_key = proj_st.get("applicationKey", "?")
+    blocks_oid = proj_st["_blocks"][1]
+    blocks_map = objs[blocks_oid][1]["data"]
+    data_dir = aproj_path.with_name(aproj_path.name + "_data")
+
+    results = []
+    for bid, ref in sorted(blocks_map.items()):
+        if not (isinstance(ref, tuple) and ref[0] == "OID"):
+            continue
+        b_cls, b_st = objs[ref[1]]
+        if not isinstance(b_st, dict):
+            continue
+        cls_name = b_cls.__name__.split(".")[-1] if isinstance(b_cls, type) else str(b_cls)
+        label = b_st.get("label") or b_st.get("_name") or b_st.get("name") or ""
+        rs_ref = None
+        for v in b_st.values():
+            if isinstance(v, tuple) and v[0] == "OID" and "ResultStore" in repr(v[2]):
+                rs_ref = v
+                break
+        lf_entries = []
+        if rs_ref is not None:
+            rs_st = objs[rs_ref[1]][1]
+            for rk_name, rk_obj in (rs_st.get("_ResultStore__result_keys") or {}).items():
+                if isinstance(rk_obj, _InertObj) and "ResultKey" in rk_obj._name and isinstance(rk_obj.state, dict):
+                    key_val = rk_obj.state.get("key")
+                    if isinstance(key_val, int):
+                        rel = result_key_to_relpath(key_val)
+                        lf_entries.append((rk_name, key_val, rel, (data_dir / rel).exists()))
+        results.append((bid, cls_name, label, lf_entries))
+    return version, proj_label, app_key, data_dir, len(objs), results
+
+
+def aproj_info(path: Path) -> None:
+    version, label, app_key, data_dir, n_objs, blocks = _inspect_aproj_blocks(path)
+    print(f"=== APROJ INFO: {path.name} ===")
+    print(f"  Project: {label!r} | Schema version: {version} | AppKey: {app_key} | ZODB objects: {n_objs:,}")
+    print(f"  Data dir: {data_dir} (exists={data_dir.exists()})")
+    with_results = [b for b in blocks if b[3]]
+    print(f"  Blocks: {len(blocks)} total, {len(with_results)} with stored .lfdata results:\n")
+    for bid, cls_name, blabel, lf_entries in with_results:
+        summary = ", ".join(f"{n}={r}{'' if ok else ' [MISSING]'}" for n, _, r, ok in lf_entries)
+        print(f"    [{bid:4d}] {cls_name:24s} | {blabel!r:28s} -> {summary}")
+
+
+def aproj_export(path: Path, out_dir: Path) -> None:
+    version, label, app_key, data_dir, _, blocks = _inspect_aproj_blocks(path)
+    if not data_dir.exists():
+        raise FileNotFoundError(f"Expected companion data directory not found: {data_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"=== APROJ EXPORT: {path.name} ({label}) -> {out_dir} ===")
+
+    exported_meshes = 0
+    seen_files: set[str] = set()
+    for bid, cls_name, blabel, lf_entries in blocks:
+        for rk_name, _, rel, exists in lf_entries:
+            if not exists or rel in seen_files:
+                continue
+            lf_path = data_dir / rel
+            try:
+                _, _, obj = _load_lfdata_file(lf_path)
+            except Exception:
+                continue
+            if isinstance(obj, _InertObj) and obj._name == "Mesh3" and isinstance(obj.state, dict):
+                verts = _extract_array_from_lfdata_node(obj.state.get("location"))
+                tris = _extract_array_from_lfdata_node(obj.state.get("tri"))
+                if verts is not None and tris is not None:
+                    seen_files.add(rel)
+                    slug = _sanitize_filename(f"{bid:04d}_{cls_name}_{blabel}_{rk_name}")
+                    out_obj = out_dir / f"{slug}.obj"
+                    _write_obj_mesh(out_obj, verts, tris)
+                    print(f"  [MESH ] {out_obj.name} ({len(verts):,} verts, {len(tris):,} tris)")
+                    exported_meshes += 1
+
+    # Export _tabledb/*.lfdb tables to CSV
+    tabledb = data_dir / "_tabledb"
+    exported_tables = 0
+    if tabledb.exists():
+        csv_dir = out_dir / "tables"
+        csv_dir.mkdir(exist_ok=True)
+        for db in sorted(tabledb.glob("*.lfdb")):
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                tables = [
+                    r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB '_t[0-9]*' ORDER BY name"
+                    ).fetchall()
+                ]
+                for tbl in tables:
+                    cur = conn.execute(f'SELECT * FROM "{tbl}"')
+                    cols = [d[0] for d in cur.description]
+                    rows = cur.fetchall()
+                    out_csv = csv_dir / f"{db.stem}_{tbl}.csv"
+                    with out_csv.open("w", newline="", encoding="utf-8") as f:
+                        w = csv.writer(f)
+                        w.writerow(cols)
+                        w.writerows(rows)
+                    print(f"  [TABLE] tables/{out_csv.name} ({len(rows):,} rows, cols={cols})")
+                    exported_tables += 1
+            finally:
+                conn.close()
+
+    print(f"Done. Exported {exported_meshes} mesh(es) and {exported_tables} table(s).")
+
+
+def lfdata_info(path: Path) -> None:
+    version, codec, obj = _load_lfdata_file(path)
+    tname = f"{obj._module}.{obj._name}" if isinstance(obj, _InertObj) else type(obj).__name__
+    print(f"=== LFDATA INFO: {path.name} ({path.stat().st_size:,} bytes) ===")
+    print(f"  Format: {version} | Codec: {codec} | Root type: {tname}")
+    if isinstance(obj, _InertObj) and obj._name == "Mesh3" and isinstance(obj.state, dict):
+        v = _extract_array_from_lfdata_node(obj.state.get("location"))
+        t = _extract_array_from_lfdata_node(obj.state.get("tri"))
+        attrs = list((obj.state.get("attr") or {}).keys())
+        if v is not None:
+            print(f"  Vertices : {v.shape} {v.dtype} | min={v.min(axis=0).tolist()} | max={v.max(axis=0).tolist()}")
+        if t is not None:
+            print(f"  Triangles: {t.shape} {t.dtype} | idx=[{int(t.min())}..{int(t.max())}]")
+        print(f"  Attrs    : {attrs}")
+    elif isinstance(obj, _InertObj) and obj._name == "Solution3" and isinstance(obj.state, dict):
+        st = obj.state
+        c = _extract_array_from_lfdata_node(st.get("centres"))
+        w = _extract_array_from_lfdata_node(st.get("coeffs"))
+        pb = _extract_array_from_lfdata_node(st.get("polybase"))
+        print(f"  FastRBF version: {st.get('version')} | basicfunc={st.get('basicfunc')} | degree={st.get('degree')} | fittype={st.get('fittype')}")
+        print(f"  Accuracy: achieved={st.get('achievedacc')} | default_eval={st.get('defaultevalacc')}")
+        if c is not None and w is not None:
+            print(f"  Centres: {c.shape} | Coeffs: {w.shape} (weights={len(c)}, drift={len(w)-len(c)})")
+        if pb is not None:
+            print(f"  Polybase: {pb.tolist()}")
+    elif isinstance(obj, _InertObj) and obj._name == "_load_array":
+        arr = _extract_array_from_lfdata_node(obj)
+        if arr is not None:
+            print(f"  Array: shape={arr.shape} dtype={arr.dtype} sample={arr[:3].tolist()}")
+    elif isinstance(obj, bytes):
+        print(f"  Raw bytes: len={len(obj):,} head={obj[:40]!r}")
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI Entrypoint
 # ---------------------------------------------------------------------------
 
 def main() -> None:
@@ -649,6 +1131,24 @@ def main() -> None:
     p_msh = sub.add_parser("msh2obj", help="Parse a Leapfrog .msh into Wavefront .obj")
     p_msh.add_argument("file", type=Path)
     p_msh.add_argument("out", type=Path)
+
+    p_lfvi = sub.add_parser("lfview-info", help="Inspect header, data-table, and scene shapes of a .lfview file")
+    p_lfvi.add_argument("file", type=Path)
+
+    p_lfve = sub.add_parser("lfview-export", help="Export meshes (.obj), points (.ply), lines (.obj) from .lfview")
+    p_lfve.add_argument("file", type=Path)
+    p_lfve.add_argument("--out", type=Path, default=Path("exported_lfview"))
+    p_lfve.add_argument("--images", action="store_true", help="Also export embedded PNG icons/textures")
+
+    p_api = sub.add_parser("aproj-info", help="Safely inspect .aproj (SQLite/ZODB) blocks and .lfdata links")
+    p_api.add_argument("file", type=Path)
+
+    p_ape = sub.add_parser("aproj-export", help="Export Mesh3 .lfdata blocks (.obj) and _tabledb/*.lfdb tables (.csv)")
+    p_ape.add_argument("file", type=Path)
+    p_ape.add_argument("--out", type=Path, default=Path("exported_aproj"))
+
+    p_lfdi = sub.add_parser("lfdata-info", help="Safely inspect a single .lfdata file")
+    p_lfdi.add_argument("file", type=Path)
 
     p_zlib = sub.add_parser("carve-zlib", help="Carve and decompress embedded zlib streams")
     p_zlib.add_argument("file", type=Path)
@@ -695,6 +1195,16 @@ def main() -> None:
         diff_files(args.file_a, args.file_b)
     elif args.cmd == "msh2obj":
         parse_msh_to_obj(args.file, args.out)
+    elif args.cmd == "lfview-info":
+        lfview_info(args.file)
+    elif args.cmd == "lfview-export":
+        lfview_export(args.file, args.out, include_images=args.images)
+    elif args.cmd == "aproj-info":
+        aproj_info(args.file)
+    elif args.cmd == "aproj-export":
+        aproj_export(args.file, args.out)
+    elif args.cmd == "lfdata-info":
+        lfdata_info(args.file)
     elif args.cmd == "carve-zlib":
         carve_zlib(args.file, args.out, args.min_size)
     elif args.cmd == "dump-sqlite":

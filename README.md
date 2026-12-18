@@ -11,10 +11,11 @@ Before writing custom parsers, separate already-solved formats from undocumented
 | Extension | Status | Notes |
 | :--- | :--- | :--- |
 | **`.msh`** | **Solved** | Leapfrog Binary Mesh. Already supported in open-source tools (**GemGIS**, **`leapfrogmshreader`**). Uses an ASCII/UTF-8 `[index]...[end]` header declaring arrays (`Location`, `Tri`), followed by raw binary arrays (typically starting at `end_of_[end] + 0x14`). |
-| **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format. |
-| **`.lfm`** | **Target** | Leapfrog Model File. |
-| **`.lfview`** / **`.lfvi`** | **Target** | Leapfrog Viewer standalone export. Common in public geological survey releases. |
-| **`.lfproj`** (+ `_data/`) | **Target** | Full Leapfrog project container and companion data directory. |
+| **`.lfview`** | **Decoded** | `LFView-21.0` standalone viewer export: 256-byte big-endian header (`81 82 83 84`), zlib data table (big-endian arrays with `float64` `shift` centroids, `uint24` triangles, paged string lists, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
+| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`version=3`, two-pickle records) linked via base32 `ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet` holding `FastRBF.objects.Mesh3` / `Solution3`) and `_tabledb/*.lfdb` SQLite drillhole databases. See [FORMATS.md](FORMATS.md). |
+| **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format (pre-2013). |
+| **`.lfm`** / **`.pl3`** | **Target** | Legacy Leapfrog Model File / 3D Point Data format. |
+| **`.lfproj`** / older `.lfview` | **Target** | Older project and viewer revisions (`LFView < 21.0`, `.aproj < v3`). |
 
 ### Release Eras
 Leapfrog has roughly **25+ major releases** across four eras, though underlying binary layouts changed far less frequently than version numbers:
@@ -66,11 +67,11 @@ Handled by `fetch_leapfrog_samples.py`:
 ## 4. End-to-End CLI Runbook
 
 ### Requirements
-* Python 3.10+ (standard library only; `numpy` optional for faster `hunt-dir` scanning).
+* Python 3.10+ (`numpy`, `pyarrow`, and `requests` recommended for `.lfview`/`.lfdata` decoding and sample fetching).
 
 ### Step 1: Fetch Public Samples
 ```bash
-# Dry run: list candidate Leapfrog files and check remote sizes
+# Dry run: list candidate Leapfrog files on DOE OpenEI GDR and check remote sizes
 python fetch_leapfrog_samples.py
 
 # Download files under 150 MB
@@ -78,3 +79,20 @@ python fetch_leapfrog_samples.py --download --max-mb 150
 
 # Include paired .omf / .dxf / .csv exports for coordinate hunting
 python fetch_leapfrog_samples.py --include-paired --download --max-mb 150
+```
+
+### Step 2: Inspect & Export Decoded Formats
+```bash
+# Inspect and export a .lfview scene (meshes -> .obj, points -> .ply, lines -> .obj)
+python lf_probe.py lfview-info "path/to/model.lfview"
+python lf_probe.py lfview-export "path/to/model.lfview" --out exported/lfview --images
+
+# Safely inspect and export a .aproj project + .aproj_data/ (.lfdata + _tabledb/*.lfdb)
+python lf_probe.py aproj-info "path/to/project.aproj"
+python lf_probe.py aproj-export "path/to/project.aproj" --out exported/aproj
+
+# Safely inspect an individual .lfdata blob (Mesh3, FastRBF Solution3, Parquet arrays)
+python lf_probe.py lfdata-info "path/to/result.lfdata"
+```
+
+See [FORMATS.md](FORMATS.md) for the verified byte-level format specifications and validation benchmarks.

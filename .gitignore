@@ -1,0 +1,12 @@
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+
+# Unpacked & carved reverse-engineering outputs
+leapfrog_samples/_unpacked/
+carved_zlib/
+exported/
+*.obj
+*.ply
+triage_report.md
