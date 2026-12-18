@@ -3,16 +3,17 @@
 lf_probe.py — All-in-one reverse-engineering toolkit for legacy Leapfrog data formats.
 
 Subcommands:
-  triage       Magic bytes, embedded containers, serialization hints, entropy, header preview
-  strings      Extract ASCII and UTF-16LE strings
-  hunt         Search a single file for a known float64/float32 coordinate
-  hunt-dir     Batch-scan a directory of carved files for a coordinate
-  diff         Byte-level diff of two witness files
-  msh2obj      Parse a standard Leapfrog binary .msh into Wavefront .obj
-  carve-zlib   Carve and decompress embedded zlib streams
-  dump-sqlite  Dump schemas from standalone or embedded SQLite 3 databases
-  raw-to-ply   Dump packed float64/float32 XYZ triplets from a byte offset to .ply
-  index-hunt   Scan for triangle index buffers (int32/uint32) and optionally export .obj
+  triage        Magic bytes, embedded containers, serialization hints, entropy, header preview
+  batch-triage  Unpack .zip archives, locate Leapfrog binaries, and write a Markdown report
+  strings       Extract ASCII and UTF-16LE strings
+  hunt          Search a single file for a known float64/float32 coordinate
+  hunt-dir      Batch-scan a directory of carved files for a coordinate
+  diff          Byte-level diff of two witness files
+  msh2obj       Parse a standard Leapfrog binary .msh into Wavefront .obj
+  carve-zlib    Carve and decompress embedded zlib streams
+  dump-sqlite   Dump schemas from standalone or embedded SQLite 3 databases
+  raw-to-ply    Dump packed float64/float32 XYZ triplets from a byte offset to .ply
+  index-hunt    Scan for triangle index buffers (int32/uint32) and optionally export .obj
 """
 
 import argparse
@@ -21,9 +22,12 @@ import re
 import sqlite3
 import struct
 import tempfile
+import zipfile
 import zlib
 from collections import Counter
 from pathlib import Path
+
+TARGET_EXTS = {".lfview", ".lfvi", ".msh", ".lfproj", ".lfm", ".ara"}
 
 MAGIC_SIGNATURES = {
     b"PK\x03\x04": "ZIP archive",
@@ -36,7 +40,7 @@ MAGIC_SIGNATURES = {
 }
 
 SERIALIZATION_HINTS = [
-    (rb"\[index\]", "Leapfrog [index] block"),
+    (rb"[index]", "Leapfrog [index] block"),
     (rb"\x80[\x02-\x05]", "Possible Python pickle"),
     (rb"serialization::archive", "Boost serialization"),
     (rb"<\?xml", "XML payload"),
@@ -49,7 +53,7 @@ ZLIB_HEADERS = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
 
 
 # ---------------------------------------------------------------------------
-# 1. Triage, Strings & Diff
+# 1. Triage, Batch Triage, Strings & Diff
 # ---------------------------------------------------------------------------
 
 def shannon_entropy(data: bytes) -> float:
@@ -60,13 +64,13 @@ def shannon_entropy(data: bytes) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
-def triage(path: Path, block_size: int = 4096) -> None:
+def triage_text(path: Path, block_size: int = 4096) -> str:
     raw = path.read_bytes()
     size = len(raw)
-    print(f"=== TRIAGE: {path.name} ({size:,} bytes) ===")
+    lines = [f"=== TRIAGE: {path.name} ({size:,} bytes) ==="]
 
     hits = [desc for sig, desc in MAGIC_SIGNATURES.items() if raw.startswith(sig)]
-    print("Magic:", ", ".join(hits) if hits else f"Unknown (first 16B: {raw[:16].hex(' ')})")
+    lines.append("Magic: " + (", ".join(hits) if hits else f"Unknown (first 16B: {raw[:16].hex(' ')})"))
 
     for sig, desc in [
         (b"PK\x03\x04", "ZIP"),
@@ -76,25 +80,114 @@ def triage(path: Path, block_size: int = 4096) -> None:
     ]:
         offsets = [m.start() for m in re.finditer(re.escape(sig), raw)]
         if offsets:
-            print(f"  Embedded {desc}: {len(offsets)} hit(s), first 5 offsets = {offsets[:5]}")
+            lines.append(f"  Embedded {desc}: {len(offsets)} hit(s), first 5 offsets = {offsets[:5]}")
 
     for pat, label in SERIALIZATION_HINTS:
         m = re.search(pat, raw)
         if m:
-            print(f"  Hint [{label}] at offset 0x{m.start():X} ({m.start()})")
+            lines.append(f"  Hint [{label}] at offset 0x{m.start():X} ({m.start()})")
 
-    entropies = [shannon_entropy(raw[i : i + block_size]) for i in range(0, size, block_size)]
+    entropies = [shannon_entropy(raw[i : i + block_size]) for i in range(0, size, block_size)] or [0.0]
     high = sum(1 for e in entropies if e >= 7.5)
     mid = sum(1 for e in entropies if 3.5 <= e < 7.5)
     low = sum(1 for e in entropies if e < 3.5)
-    print(
+    lines.append(
         f"Entropy ({block_size}B blocks): min={min(entropies):.2f}, max={max(entropies):.2f} "
         f"| high(>7.5)={high}, mid={mid}, low(<3.5)={low}"
     )
 
-    print("\nFirst 256 bytes (printable preview):")
+    lines.append("\nFirst 256 bytes (printable preview):")
     preview = "".join(chr(b) if 32 <= b < 127 or b in (9, 10, 13) else "." for b in raw[:256])
-    print(preview)
+    lines.append(preview)
+    return "\n".join(lines)
+
+
+def triage(path: Path, block_size: int = 4096) -> None:
+    print(triage_text(path, block_size))
+
+
+def _safe_extract(zip_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            target = (dest_dir / member.filename).resolve()
+            if not str(target).startswith(str(dest_root)):
+                print(f"  [WARN] Skipping unsafe path in {zip_path.name}: {member.filename}")
+                continue
+            zf.extract(member, dest_dir)
+
+
+def _unpack_archives(input_dir: Path, extract_root: Path) -> None:
+    zips = sorted(input_dir.rglob("*.zip"))
+    if not zips:
+        return
+    print(f"Found {len(zips)} zip archive(s). Unpacking...")
+    for zp in zips:
+        if extract_root.resolve() in zp.resolve().parents:
+            continue
+        out_dir = extract_root / zp.stem
+        if out_dir.exists() and any(out_dir.iterdir()):
+            print(f"  [SKIP] Already unpacked: {zp.name}")
+            continue
+        try:
+            print(f"  [UNZIP] {zp.name} -> {out_dir}")
+            _safe_extract(zp, out_dir)
+        except zipfile.BadZipFile:
+            print(f"  [ERR] Corrupt zip file: {zp.name}")
+
+
+def _extract_summary_line(output: str, prefix: str) -> str:
+    for line in output.splitlines():
+        if line.startswith(prefix):
+            return line.split(":", 1)[1].strip()
+    return "—"
+
+
+def batch_triage(input_dir: Path, report_path: Path) -> None:
+    """Unpack zip archives, locate Leapfrog binaries, and write a Markdown triage report."""
+    extract_root = input_dir / "_unpacked"
+    _unpack_archives(input_dir, extract_root)
+
+    files = sorted(
+        p for p in input_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in TARGET_EXTS
+    )
+    print(f"\nFound {len(files)} Leapfrog file(s) to triage.")
+
+    rows = []
+    details = []
+
+    for f in files:
+        rel = f.relative_to(input_dir)
+        size_kb = f.stat().st_size / 1024
+        try:
+            out = triage_text(f)
+            ok = True
+        except Exception as e:
+            out = f"ERROR: {e}"
+            ok = False
+
+        magic = _extract_summary_line(out, "Magic:") if ok else "ERROR"
+        entropy = _extract_summary_line(out, "Entropy") if ok else "—"
+        rows.append((str(rel), f.suffix.lower(), f"{size_kb:,.1f} KB", magic, entropy))
+        details.append((str(rel), out))
+        print(f"  [{'OK' if ok else 'ERR'}] {rel} ({size_kb:,.1f} KB)")
+
+    with report_path.open("w", encoding="utf-8") as md:
+        md.write("# Leapfrog Sample Triage Report\n\n")
+        md.write(f"Scanned `{input_dir}` — **{len(files)}** target file(s) found.\n\n")
+        md.write("## Summary\n\n")
+        md.write("| File | Ext | Size | Magic | Entropy |\n")
+        md.write("| :--- | :--- | ---: | :--- | :--- |\n")
+        for rel, ext, size_str, magic, entropy in rows:
+            md.write(f"| `{rel}` | `{ext}` | {size_str} | {magic} | {entropy} |\n")
+
+        md.write("\n---\n\n## Detailed `lf_probe.py` Output\n\n")
+        for rel, out in details:
+            md.write(f"### `{rel}`\n\n```text\n{out}\n```\n\n")
+
+    print(f"\nReport written to {report_path}")
 
 
 def dump_strings(path: Path, min_len: int = 5, limit: int = 60) -> None:
@@ -440,7 +533,6 @@ def index_hunt(
     print(f"=== INDEX HUNT: {path.name} | num_verts={num_verts:,}, dtype={dtype}, min_tris={min_tris} ===")
 
     candidates = []
-    # Check all 3 4-byte-aligned phases within a 12-byte triangle triplet
     for phase in (0, 4, 8):
         run_start = None
         run_count = 0
@@ -481,7 +573,6 @@ def index_hunt(
         if run_start is not None and run_count >= min_tris:
             candidates.append((run_start, run_count, min_idx, max_idx))
 
-    # Sort by triangle count descending
     candidates.sort(key=lambda x: x[1], reverse=True)
 
     if not candidates:
@@ -531,6 +622,10 @@ def main() -> None:
 
     p_tri = sub.add_parser("triage", help="Magic bytes, embedded streams, entropy, header preview")
     p_tri.add_argument("file", type=Path)
+
+    p_btri = sub.add_parser("batch-triage", help="Unpack zip archives and triage all Leapfrog files into a report")
+    p_btri.add_argument("--input", type=Path, default=Path("leapfrog_samples"), help="Folder with downloaded samples")
+    p_btri.add_argument("--report", type=Path, default=Path("triage_report.md"), help="Output Markdown report")
 
     p_str = sub.add_parser("strings", help="Extract ASCII and UTF-16LE strings")
     p_str.add_argument("file", type=Path)
@@ -588,6 +683,8 @@ def main() -> None:
     args = p.parse_args()
     if args.cmd == "triage":
         triage(args.file)
+    elif args.cmd == "batch-triage":
+        batch_triage(args.input, args.report)
     elif args.cmd == "strings":
         dump_strings(args.file, min_len=args.min)
     elif args.cmd == "hunt":
