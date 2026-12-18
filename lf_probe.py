@@ -15,6 +15,7 @@ Subcommands:
   aproj-info    Safely inspect .aproj (SQLite/ZODB) blocks and resolved .lfdata paths
   aproj-export  Export Mesh3 .lfdata blocks (.obj) and _tabledb/*.lfdb tables (.csv)
   lfdata-info   Safely inspect a .lfdata (lfdata-1.0 / pickle_plus_parquet) file
+  unseen        Emit a privacy-safe, data-free structural report for unseen formats/versions
   carve-zlib    Carve and decompress embedded zlib streams
   dump-sqlite   Dump schemas from standalone or embedded SQLite 3 databases
   raw-to-ply    Dump packed float64/float32 XYZ triplets from a byte offset to .ply
@@ -1404,6 +1405,10 @@ def main() -> None:
     p_lfdi = sub.add_parser("lfdata-info", help="Safely inspect a single .lfdata file")
     p_lfdi.add_argument("file", type=Path)
 
+    p_uns = sub.add_parser("unseen", help="Emit a privacy-safe, data-free structural report for unseen formats/versions")
+    p_uns.add_argument("file", type=Path)
+    p_uns.add_argument("--json", action="store_true", help="Emit raw JSON without Markdown fences")
+
     p_zlib = sub.add_parser("carve-zlib", help="Carve and decompress embedded zlib streams")
     p_zlib.add_argument("file", type=Path)
     p_zlib.add_argument("--out", type=Path, default=Path("carved_zlib"))
@@ -1469,6 +1474,11 @@ def main() -> None:
             aproj_export(args.file, args.out, fmt=args.format)
     elif args.cmd == "lfdata-info":
         lfdata_info(args.file)
+    elif args.cmd == "unseen":
+        import json
+        from leapfrog_re.unseen import scan_unseen
+        rep = json.dumps(scan_unseen(args.file), indent=2)
+        print(rep if args.json else f"```json\n{rep}\n```")
     elif args.cmd == "carve-zlib":
         carve_zlib(args.file, args.out, args.min_size)
     elif args.cmd == "dump-sqlite":

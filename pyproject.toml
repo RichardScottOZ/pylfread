@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leapfrog-re"
+version = "0.2.0"
+description = "Clean-room Python reader, triage toolkit, and open-format converter (PyVista, VTK, GeoH5) for Leapfrog binary formats"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+parquet = ["pyarrow>=14"]
+hdf5 = ["tables>=3.9", "h5py>=3.10"]
+pyvista = ["pyvista>=0.43"]
+geoh5 = ["geoh5py>=0.9"]
+plots = ["matplotlib>=3.8", "scipy>=1.11"]
+fetch = ["requests>=2.31"]
+all = [
+    "pyarrow>=14",
+    "tables>=3.9",
+    "h5py>=3.10",
+    "pyvista>=0.43",
+    "geoh5py>=0.9",
+    "matplotlib>=3.8",
+    "scipy>=1.11",
+    "requests>=2.31",
+]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+lf-probe = "lf_probe:main"
+lf-convert = "lf_convert:main"
+lf-unseen = "leapfrog_re.unseen:main"
+
+[tool.setuptools]
+py-modules = ["lf_probe", "lf_convert", "fetch_leapfrog_samples"]
+packages = ["leapfrog_re"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

@@ -1,6 +1,9 @@
 # Leapfrog Legacy Binary Format Reverse-Engineering Toolkit
 
-A Python toolkit and methodology for triaging, carving, and reverse-engineering legacy ARANZ Geo / Seequent Leapfrog binary formats (`.ara`, `.lfm`, `.lfview`, `.aproj`, `.lfdata`, `.lfdb`, and `.msh`).
+A clean-room Python reader, triage toolkit, and open-format converter (**PyVista**, **VTK**, **GeoH5**) for ARANZ Geo / Seequent Leapfrog binary formats (`.lfview`, `.aproj`, `.lfdata`, `.lfdb`, `.msh`, `.lfsc`, and legacy `.ara` / `.lfm` / `.pl3`).
+
+> [!IMPORTANT]
+> **Clean-Room & Non-Affiliation Notice:** This project has **no affiliation with, and is not endorsed, sponsored, or certified by, ARANZ Geo, Seequent, Bentley Systems, or any of their successors.** All specifications and parsers were derived solely by clean-room byte-level analysis of publicly downloadable datasets and paired open exports (CSV, GOCAD `.ts`, OMF) — no Leapfrog/Seequent software was installed, imported, executed, or disassembled. Reading proprietary formats only; writing proprietary Leapfrog formats is out of scope. See [docs/provenance.md](docs/provenance.md) for the full dataset & validation trail.
 
 ## Showcase: Clean-Room Extraction & Verification (Dixie Valley Test Set)
 
@@ -89,13 +92,22 @@ Handled by `fetch_leapfrog_samples.py`:
 
 ## 4. End-to-End CLI Runbook
 
-### Requirements
-* Python 3.10+ (`numpy`, `pyarrow`, `requests`, and `matplotlib` for core decoding, sample fetching, and showcase plots).
-* Optional isolated Conda environment for **PyVista**, **`geoh5py`**, and **PyTables HDF5 `.lfdata`** support ([`environment.yml`](environment.yml)):
+### Requirements & Installation
+* Core reader: Python 3.10+ with `numpy` (`pyarrow`, `tables`/`h5py`, `pyvista`, `geoh5py`, `matplotlib`, `requests` optional depending on format/converter).
+* Install as an editable Python package (exposes `leapfrog_re` + `lf-probe`, `lf-convert`, `lf-unseen` commands):
   ```bash
+  # Recommended isolated Conda environment (PyVista + geoh5py + PyTables + PyArrow)
   conda env create -f environment.yml
   conda activate leapfrog-re
+  pip install -e ".[dev]" --no-deps
   ```
+
+### Reporting Unseen Formats / Versions (Privacy-Safe)
+Have an older `.ara`, `.lfm`, `.pl3`, `.aproj v1`, or mining block-model project? Run the data-free structural scanner and open an **Unseen Format** issue — it never prints coordinates, assay values, hole IDs, project/shape names, or filenames:
+```bash
+python -m leapfrog_re.unseen path/to/file.aproj
+# or: lf-unseen path/to/file.lfview
+```
 
 ### Step 1: Fetch Public Samples
 ```bash
@@ -132,20 +144,23 @@ python lf_probe.py lfdata-info "path/to/result.lfdata"
 python examples/render_dixie_showcase.py
 ```
 
-#### Python API (`lf_convert.py` — PyVista, VTK, and `geoh5py`)
+#### Python API (`leapfrog_re` & `lf_convert` — PyVista, VTK, and `geoh5py`)
 ```python
-import lf_convert
+from leapfrog_re import LFView, AProj, LFData
 
-# Direct in-memory PyVista MultiBlock (no temp files)
-mb = lf_convert.lfview_to_pyvista("N Dixie Viewer.lfview")
-mb.plot()
+# High-level read-only readers
+scene = LFView("N Dixie Viewer.lfview")
+mb = scene.to_pyvista()                  # Direct in-memory pyvista.MultiBlock
+scene.to_vtk("exported/vtk")             # Zero-dep VTK .vtp + .vtm
+scene.to_geoh5("exported/model.geoh5")   # Native Geoscience ANALYST .geoh5
+
+proj = AProj("N Dixie.aproj")
+proj.to_geoh5("exported/project.geoh5")  # Surfaces + Drillholes (dip converted)
 
 # Evaluate a FastRBF Solution3 (.lfdata) directly onto a 3D PyVista ImageData grid
-grid = lf_convert.fastrbf_to_pyvista_grid("N Dixie.aproj_data/d/4aqaaaaaaaaa.lfdata", shape=(40, 40, 25))
+rbf = LFData("N Dixie.aproj_data/d/4aqaaaaaaaaa.lfdata")
+grid = rbf.to_pyvista_grid(shape=(40, 40, 25), scalar_name="Temp_C")
 grid.contour([20, 40, 60]).plot()
-
-# Native GeoH5 workspace (Surfaces, Curves, Points, and Drillholes with dip conversion)
-lf_convert.aproj_to_geoh5("N Dixie.aproj", "exported/n_dixie.geoh5")
 ```
 
 See [FORMATS.md](FORMATS.md) for the verified byte-level format specifications and validation benchmarks.

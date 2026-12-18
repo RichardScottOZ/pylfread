@@ -1,0 +1,28 @@
+# Clean-Room Research Provenance
+
+This project was developed strictly by **clean-room binary analysis** using only publicly accessible datasets, paired open-format exports, and standard open-source libraries.
+
+* **No proprietary Leapfrog, ARANZ Geo, Seequent, or Bentley software** (desktop applications, viewers, SDKs, or compiled binaries) was installed, imported, executed, or disassembled at any point.
+* **Read-only scope:** This toolkit only *reads* proprietary Leapfrog files and converts extracted geometry/data into openly specified formats (VTK `.vtp`/`.vtm`, PyVista, GeoH5 `.geoh5`, Wavefront `.obj`, PLY, CSV). Writing or mutating proprietary Leapfrog formats is explicitly out of scope.
+* **Safe deserialization:** Every `.aproj` (SQLite/ZODB) and `.lfdata` Pickle stream is inspected through an inert custom `pickle.Unpickler` (`_InertUnpickler`) that never imports external modules or executes target constructors.
+
+---
+
+## Public Datasets Analyzed & Validation Trail
+
+| # | Dataset / Source | Era & Generator | Formats Verified | Key Clean-Room Findings & Quantitative Proofs |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | **DOE OpenEI GDR 1682 — BRIDGE Dixie Valley** (`N Dixie` Pirouette Mtn & `S Dixie` Elevenmile Canyon) — `https://gdr.openei.org/files/1682/BRIDGE_Leafrog_Models_DixieValley.zip` | 2023 · *Leapfrog Geothermal 2022.1.1* (`AppKey: GI11`) | `.lfview` (`LFView-21.0`), `.aproj` (`v2` & `v3`), `.lfdata` (`lfdata-1.0` `pickle_plus_parquet`), `.lfdb` | Decoded 256-byte big-endian `.lfview` header, `zlib` data table, `uint24` triangles, `float64` `shift` centroids, paged strings, PNGs; decoded SQLite ZODB `.aproj` & exact `ResultKey3` base32 sharding (`63/63` resolved); decoded `Mesh3`, `Desurveyor`, and `FastRBF.objects.Solution3`. **Validation:** Topography (`249,994` verts, `497,988` tris) matches `.lfdata` triangles **bit-exact** and vertices within **0.486 mm**; well collars (`63/63` N Dixie, `52/52` S Dixie) match paired CSVs within **0.320 mm** (`.lfview`) and **0.000 mm** (`.lfdb`); clean-room `FastRBF Solution3` biharmonic equation matches all 7 raw isosurfaces (`10–70 °C`) centered on `0.0 °C`. |
+| 2 | **GNS Science NZ — Pukekohe 3D Geological Model (GM12a)** — `doi:10.21420/PD...` (`https://data.gns.cri.nz/rgmad/downloads/UrbanGeology/PukekoheGeologicalModel/LeapFrog_ViewerFile.zip` & `Model_Outputs_3D.zip`) | 2022 · *Leapfrog Geo 5.1.0* | `.lfview` (`LFView-18.0`), paired GOCAD `.ts` volumes | Verified Semantic-Era `LFView-18.0` compatibility across 24 shapes (8 stratigraphic volumes, 10 faults, 3,083 boreholes, coastline/roads). **Validation:** Waipapa Group volume matches paired GOCAD `.ts` with exact `21,718` triangles and **0.0002 m (0.2 mm)** bounding-box agreement. |
+| 3 | **Borealis Canada — Bellemare 3D Geological Model** — `doi:10.5683/SP3/NCS7K0` (`Bellemare3D_model_LeapFrog_Geo.zip`) | 2021–2025 · *Leapfrog Geo 2021.2.3* (`AppKey: LG10`) | `.aproj` (`v3`), `.lfdata` (`lfdata-1.0` + PyTables HDF5/Blosc), `.lfdb` + `changelog.lfdb`, `metadata.json` | Confirmed identical `.aproj` ZODB architecture between Leapfrog Geo (`LG10`) and Geothermal (`GI11`); discovered **`.lfdata` Variant 2** (raw HDF5 `\x89HDF\r\n\x1a\n` PyTables Blosc-compressed `CARRAY` with `/data`, `/index`, `/mask` datasets for masked tabular columns), plus `metadata.json` CRS schema and `_tabledb/changelog.lfdb`. |
+| 4 | **Geological Society of London SP453.4 — Cloncurry E1 Group IOCG (NW Queensland)** — `doi:10.6084/m9.figshare.4801771` (`SP453.4_si_004.unk`) | 2016-04-28 · *Leapfrog Geo 3.0.0* | `.lfview` (`LFView-11.0`, 238 meshes) | Verified `LFView-11.0` compatibility (238 lithology/fault/Cu-Au-Co-Fe-S-P-La-U-Mo grade shells), `uint8` triangle index buffers for small meshes (`< 256` verts), and original `<flat><colour>` RGB styling. |
+| 5 | **NZJGG Figshare — Taupo Volcanic Zone & 2020–2023 Figshare Supplements** — `doi:10.6084/m9.figshare.5711392`, `11923569`, `24595647` | 2017–2022 · *Geothermal 3.3.1*, *Geo 5.0.3*, *Geo 2022.1.0* | `.lfview` (`LFView-14.0`, `18.0`, `21.0`) via HTTP Range XML schema inspection | Confirmed continuous byte compatibility across `LFView-14.0` (`rgb` vertex colors, `<stringlist-data>`), `LFView-18.0`, and `LFView-21.0`. |
+| 6 | **Internet Archive Wayback Machine — Christchurch–West Melton 3D Model** (`2011-07-13`, `leapfrog3d.com`) | 2011-07-13 · *Leapfrog Hydro 1.4.0 (build 432)* | `.lfview` (`LFView-3.0`, 8 scenes) | Extended verified `.lfview` lineage back to **2011**: discovered omitted `<data-table compression>` attribute (auto-detected via zlib magic), unshifted absolute big-endian `float32`/`float64` vectors, multi-`<scene>` slideshows, and `<decals>` lines. |
+| 7 | **Internet Archive Wayback Machine — 2012 Example Scene & 2015 Sunrise Dam** (`examplescenesmall.lfsc`, `SunriseDam.lfsc`) | 2012–2015 · Generation-1 ARANZ Scene | `.lfsc` (`%Leapfrog-1.2\x00\x00\x00`) | Forensically characterized 16-byte header + 16-byte block-aligned (`(len - 16) % 16 == 0`), 0-duplicate-block, flat `7.96–7.97 bits/byte` encrypted payload; documented and flagged automatically in `lf_probe.py triage` and `lf-unseen`. |
+
+---
+
+## Independent Open-Source References
+* **`.msh` baseline:** Already documented in open-source libraries [GemGIS](https://github.com/cgre-aachen/gemgis) and [leapfrogmshreader](https://github.com/ThomasMGeo/leapfrogmshreader).
+* **Open output targets:** VTK XML PolyData/MultiBlock specification, [PyVista](https://docs.pyvista.org/), and Mira Geoscience's open [GEOH5 / `geoh5py`](https://github.com/MiraGeoscience/geoh5py) specification.
+* **Project structure inspiration:** Clean-room provenance and privacy-safe unseen-feature reporting inspired by [jcapriot/pygdb](https://github.com/jcapriot/pygdb).

@@ -2,6 +2,10 @@
 __pycache__/
 *.pyc
 *.pyo
+*.egg-info/
+.pytest_cache/
+build/
+dist/
 
 # Unpacked, extra downloaded archives, & carved reverse-engineering outputs
 leapfrog_samples/_unpacked/

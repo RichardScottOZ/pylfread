@@ -15,3 +15,4 @@ dependencies:
       - geoh5py
       - tables
       - h5py
+      - pytest

@@ -1,0 +1,48 @@
+name: Unseen Leapfrog Format / Feature Report
+description: Report an unsupported Leapfrog format (.ara, .lfm, .pl3, .aproj v1, block model, or unseen .lfview version) using a privacy-safe, data-free structural report.
+title: "[Unseen Format] "
+labels: ["unseen-format"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping expand clean-room format coverage!
+        Please run `python -m leapfrog_re.unseen path/to/file` (or `lf-unseen path/to/file`) and paste the JSON output below.
+        **Privacy guarantee:** `lf-unseen` never outputs coordinates, assay values, project/shape names, hole IDs, or filenames — only headers, versions, codecs, XML tags, and internal class names.
+
+  - type: dropdown
+    id: format_ext
+    attributes:
+      label: File extension / format family
+      options:
+        - ".ara (Legacy ARANZ mesh / points)"
+        - ".lfm (Leapfrog Model File)"
+        - ".pl3 (Legacy 3D Point Data)"
+        - ".aproj / .lfdata (Project or Block Model)"
+        - ".lfview (Unseen viewer version)"
+        - ".lfsc (Legacy scene)"
+        - ".msh (Unseen mesh variant)"
+        - "Other"
+    validations:
+      required: true
+
+  - type: input
+    id: software_era
+    attributes:
+      label: Approximate Leapfrog edition & year (if known)
+      placeholder: "e.g., Leapfrog Mining 2.5 (2012), Leapfrog Geo 4.2 (2018), Leapfrog Works 2024.1"
+
+  - type: textarea
+    id: unseen_json
+    attributes:
+      label: Output of `lf-unseen <file>`
+      description: Paste the full JSON block printed by `python -m leapfrog_re.unseen <file>`.
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: public_sample
+    attributes:
+      label: Optional link to a public dataset containing this format
+      description: If this file comes from a public geological survey, journal supplement, or open data portal (DOI/URL), please link it here so we can write automated validation tests.
