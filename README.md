@@ -12,6 +12,12 @@ All figures below were generated **without any Leapfrog software** directly from
 
 ![Quantitative validation: .lfview vs .lfdata, .lfdb vs CSV, and FastRBF Solution3 residuals](examples/figures/dixie_validation_summary.png)
 
+### Multi-Era PyVista 3D Showcase (Leapfrog Geo 5.1 `LFView-18.0` & Geo 2021.2 `.aproj`)
+
+Rendered directly in-memory with `lf_convert.lfview_to_pyvista()` and `lf_convert.aproj_to_pyvista()` ([`examples/render_pyvista_showcase.py`](examples/render_pyvista_showcase.py)):
+
+![PyVista 3D renders of GNS Pukekohe LFView-18.0 and Borealis Bellemare Leapfrog Geo .aproj](examples/figures/pyvista_multi_edition_3d.png)
+
 ---
 
 ## 1. Format Triage & Version Lineage
@@ -21,8 +27,8 @@ Before writing custom parsers, separate already-solved formats from undocumented
 | Extension | Status | Notes |
 | :--- | :--- | :--- |
 | **`.msh`** | **Solved** | Leapfrog Binary Mesh. Already supported in open-source tools (**GemGIS**, **`leapfrogmshreader`**). Uses an ASCII/UTF-8 `[index]...[end]` header declaring arrays (`Location`, `Tri`), followed by raw binary arrays (typically starting at `end_of_[end] + 0x14`). |
-| **`.lfview`** | **Decoded** | `LFView-21.0` standalone viewer export: 256-byte big-endian header (`81 82 83 84`), zlib data table (big-endian arrays with `float64` `shift` centroids, `uint24` triangles, paged string lists, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
-| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`version=3`, two-pickle records) linked via base32 `ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet` holding `FastRBF.objects.Mesh3` / `Solution3`) and `_tabledb/*.lfdb` SQLite drillhole databases. See [FORMATS.md](FORMATS.md). |
+| **`.lfview`** | **Decoded** | Verified across **`LFView-11.0`, `14.0`, `18.0`, and `21.0` (2016–2023, Geo & Geothermal)**: 256-byte big-endian header (`81 82 83 84`), zlib data table (`float32` + `float64` `shift` centroids, `uint8/16/24` triangles, `rgb`, paged string lists, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
+| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`v2` & `v3`, `GI11` Geothermal & `LG10` Geo) linked via base32 `ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet` + PyTables HDF5/Blosc CArray) and `_tabledb/*.lfdb` SQLite databases. See [FORMATS.md](FORMATS.md). |
 | **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format (pre-2013). |
 | **`.lfm`** / **`.pl3`** | **Target** | Legacy Leapfrog Model File / 3D Point Data format. |
 | **`.lfproj`** / older `.lfview` | **Target** | Older project and viewer revisions (`LFView < 21.0`, `.aproj < v3`). |
@@ -78,7 +84,11 @@ Handled by `fetch_leapfrog_samples.py`:
 
 ### Requirements
 * Python 3.10+ (`numpy`, `pyarrow`, `requests`, and `matplotlib` for core decoding, sample fetching, and showcase plots).
-* Optional for open-format conversion via [`lf_convert.py`](lf_convert.py): `pyvista` (in-memory `PolyData` / `MultiBlock` / `ImageData`) and `geoh5py` (`.geoh5` for Geoscience ANALYST). VTK `.vtp`/`.vtm` export requires no extra VTK install.
+* Optional isolated Conda environment for **PyVista**, **`geoh5py`**, and **PyTables HDF5 `.lfdata`** support ([`environment.yml`](environment.yml)):
+  ```bash
+  conda env create -f environment.yml
+  conda activate leapfrog-re
+  ```
 
 ### Step 1: Fetch Public Samples
 ```bash

@@ -796,7 +796,7 @@ class LFViewArchive:
             }[dtype]
             arr = np.frombuffer(buf, dtype=np_dt)
             ncols = len(arr) // n
-            arr = arr.reshape((n, ncols) if ncols > 1 else (n,))
+            arr = np.ascontiguousarray(arr.reshape((n, ncols) if ncols > 1 else (n,)), dtype=arr.dtype.newbyteorder("="))
         if "shift" in el.attrib:
             shift = np.array([float(x) for x in el.attrib["shift"].split()], dtype=np.float64)
             arr = arr.astype(np.float64) + shift
@@ -1294,6 +1294,20 @@ def aproj_export(path: Path, out_dir: Path, fmt: str = "obj") -> None:
 
 
 def lfdata_info(path: Path) -> None:
+    raw_head = path.read_bytes()[:8]
+    if raw_head == b"\x89HDF\r\n\x1a\n":
+        print(f"=== LFDATA INFO: {path.name} ({path.stat().st_size:,} bytes) ===")
+        print("  Format: HDF5 / PyTables CArray (Blosc-compressed masked column)")
+        try:
+            import tables
+            with tables.open_file(path, "r") as h5:
+                for node in h5.walk_nodes("/", "Array"):
+                    arr = node.read()
+                    print(f"  Dataset {node._v_pathname:10s}: shape={arr.shape}, dtype={arr.dtype}, sample={arr[:5].tolist()}")
+        except ImportError:
+            print("  (Install 'tables' / PyTables to inspect Blosc-compressed HDF5 datasets)")
+        return
+
     version, codec, obj = _load_lfdata_file(path)
     tname = f"{obj._module}.{obj._name}" if isinstance(obj, _InertObj) else type(obj).__name__
     print(f"=== LFDATA INFO: {path.name} ({path.stat().st_size:,} bytes) ===")

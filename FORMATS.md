@@ -1,12 +1,16 @@
 # Leapfrog Binary Format Specifications (Clean-Room Findings)
 
-This document records verified clean-room binary specifications derived from public Leapfrog datasets (starting with the DOE OpenEI GDR **BRIDGE Dixie Valley** datasets, created with *Leapfrog Geothermal 2022.1.1*, project format version `3`, `LFView-21.0`, `lfdata-1.0`).
+This document records verified clean-room binary specifications derived from public Leapfrog datasets spanning **2016–2023** across both **Leapfrog Geo** and **Leapfrog Geothermal**:
+* **DOE OpenEI GDR BRIDGE Dixie Valley** (`Leapfrog Geothermal 2022.1.1`, `.aproj` v2 & v3, `LFView-21.0`, `lfdata-1.0`)
+* **GNS Science NZ Pukekohe 3D Model** (`Leapfrog Geo 5.1.0`, `LFView-18.0`, paired with GOCAD `.ts` surfaces)
+* **Borealis Canada Bellemare 3D** (`Leapfrog Geo 2021.2.3`, `.aproj` v3, `lfdata-1.0` + PyTables HDF5 `.lfdata`)
+* **Historical Figshare `.lfview` headers & XML manifests** (`LFView-11.0` from `2016-04-28` *Leapfrog Geo 3.0.0* Cloncurry IOCG; `LFView-14.0` from `2017-09-13` *Leapfrog Geothermal 3.3.1* Taupo Volcanic Zone; `LFView-18.0` from `2020-02-06` *Leapfrog Geo 5.0.3*; `LFView-21.0` from `2022-11-14` *Leapfrog Geo 2022.1.0*)
 
 ---
 
-## 1. `.lfview` — Leapfrog Viewer Standalone Scene (`LFView-21.0`)
+## 1. `.lfview` — Leapfrog Viewer Standalone Scene (`LFView-11.0` through `LFView-21.0`)
 
-A single self-contained file consisting of three contiguous regions:
+Verified byte-compatible across **four major versions (2016–2023)**: `LFView-11.0`, `LFView-14.0`, `LFView-18.0`, and `LFView-21.0`. Every version shares the same three-region layout:
 
 ```text
 +--------------------------------------------------+ 0x00000000
@@ -48,7 +52,7 @@ The manifest has three top-level sections:
   * Observed `(class, components)` mappings:
     * `scalar`, `index`, `texcoord` → 1 value per element (`texcoord` is a 1D colormap lookup coordinate when coloring surfaces by scalar values)
     * `segment` → 2 vertex indices per element
-    * `vector`, `triangle` → 3 values per element
+    * `vector`, `triangle`, `rgb` → 3 values per element (`triangle` indices use `uint8`, `uint16`, `uint24`, or `uint32` depending on vertex count; `rgb` uses `uint8` per-vertex color)
   * **Centroid Shift (`shift`):** Vertex arrays (`class="vector"`, `datatype="float32"`) store `float32` offsets relative to a `float64` centroid specified in the `shift` attribute:
     $$\mathbf{p}_{\text{world}} = \text{float64}(\mathbf{p}_{\text{raw}}) + \mathbf{s}_{\text{shift}}$$
 * **`<paged-stringlist-data>`**: Attributes: `id`, `offset`, `length`, `n-strings`, with child `<page-lengths><array idref="..."/></page-lengths>` and `<page-n-strings><array idref="..."/></page-n-strings>`.
@@ -57,12 +61,14 @@ The manifest has three top-level sections:
 * **`<colourmap-data>`**: `zlib`-compressed `n-elements × 3` `uint8` RGB LUT (e.g. `1024 × 3 = 3072` bytes).
 * **`<pixels-data>`**: Uncompressed image payload (e.g. `encoding="png"`, starting directly with `\x89PNG\r\n\x1a\n`).
 
-### 1.4 Cross-Validation Results (N Dixie)
-* **Topography mesh** (`249,994` vertices, `497,988` triangles, `uint24` indices) vs `.lfdata` ground truth:
+### 1.4 Cross-Validation Results
+* **N Dixie Topography (`LFView-21.0`, `249,994` verts, `497,988` tris, `uint24` indices)** vs `.lfdata` ground truth:
   * Triangles: **100% bit-exact match** (`497,988 / 497,988`).
   * Vertices: max abs error **`0.00048 m`** in X/Y (`float32` quantization over ~10 km radius around `shift`) and **`0.000000 m`** in Z.
-* **Well collars** (`63 / 63` wells) vs `TGH_Hunt_Location_NDixie.csv`:
+* **N Dixie Well collars (`63 / 63` wells)** vs `TGH_Hunt_Location_NDixie.csv`:
   * Max abs error: **`0.00032 m`**.
+* **GNS Pukekohe Waipapa Group (`LFView-18.0`, Leapfrog Geo 5.1.0, `21,718` tris)** vs paired GOCAD `.ts` volume:
+  * Triangles: exact count (`21,718 == 21,718`); bounding-box min error **`0.0002 m` (0.2 mm)**.
 
 ---
 
@@ -86,9 +92,11 @@ Each `data.data` blob contains **two back-to-back Python Pickle Protocol 4 strea
 
 ### 2.3 Object Graph & `ResultKey3` → `.lfdata` Path Formula
 * `oid = 0`: `PersistentMapping({'__base__': OID(1)})`
-* `oid = 1`: `engine.project.LeapfrogProject` (`label`, `applicationKey`, `_blocks` → `PersistentMapping[block_id → Block]`, `extents`, etc.)
+* `oid = 1`: `engine.project.LeapfrogProject` (`label`, `applicationKey`, `_blocks` → `PersistentMapping[block_id → Block]`, `extents`, etc.).
+  * Observed `applicationKey` product codes: `'GI11'` = **Leapfrog Geothermal**, `'LG10'` = **Leapfrog Geo** (identical binary storage architecture).
+* Companion `.aproj_data/metadata.json` (present in Geo 2021.2+) stores CRS metadata (`coordinate_system`: `well_known_id`, `well_known_text`, `local_datum`, `unit`).
 * Each `Block` references an `engine.base.ResultStore` whose `_ResultStore__result_keys` maps logical names (e.g. `'mesh'`, `'interp'`, `'locations'`, `'desurveyor'`) to `common.resultdb.keys.ResultKey3(key=<uint64>, result_hash=<sha256_hex>)`.
-* The on-disk path inside `<Project>.aproj_data/` is computed directly from `key` (verified **63 / 63** exact matches with 0 misses):
+* The on-disk path inside `<Project>.aproj_data/` is computed directly from `key` (verified across Dixie Valley v2/v3 and Bellemare Geo with 0 misses):
 
 ```python
 import base64, struct
@@ -127,20 +135,28 @@ Each `.lfdata` file stores one serialized calculation result behind a **64-byte 
 * **Saved Scenes (`gaze-state-2.0\x00...`):** Nested Pickle Protocol 5 stream describing saved scene/camera state.
 * **Spatial Acceleration Trees (`TriangleTreeBuffer` / `PanelTreeBuffer`):** Raw C++ binary spatial tree cache for fast 2D/3D ray/surface queries (not required to reconstruct geometry, since vertices/triangles live in `Mesh3`).
 
+### 3.2 Variant 2 — PyTables HDF5 + Blosc `.lfdata` (Observed in Leapfrog Geo 2021.2)
+Some tabular/polyline attribute blocks (`PolylineAttributesTableBlock`, `IDColumnBlock`, `meta.status`, `meta.valid_rows`) store `.lfdata` files as **raw HDF5 containers** (`89 48 44 46 0d 0a 1a 0a` starting at offset `0x0`, no 64-byte `lfdata-1.0` header) written by **PyTables** (`PYTABLES_FORMAT_VERSION`) with **Blosc-compressed `CARRAY`** datasets:
+* `/data` — column values (e.g. `int64`)
+* `/index` — 0-based row indices (`uint32`)
+* `/mask` — boolean null/invalid mask (`bool`)
+
+Readable directly with `tables.open_file(path, "r")` (or `lf_probe.py lfdata-info`).
+
 ---
 
 ## 4. `.lfdb` — Drillhole & Tabular Data (`_tabledb/<block_id>.lfdb`)
 
-Standard **SQLite 3** database named after the owning `CollarTableBlock` / table block ID (e.g. `27.lfdb`).
+Standard **SQLite 3** database named after the owning block ID (e.g. `27.lfdb`, `2202.lfdb`), plus an optional `_tabledb/changelog.lfdb` audit database (`user`, `event`, `identity`, `object`, `changelog` tables).
 
-* `_t1`: Collar table (`id, holeid, x, y, z, _z_on_terrain, maxdepth, trench`)
-* `_t2`: Survey table (`id, holeid, depth, dip, azimuth`)
-* `_t3`, `_t4`, ...: Imported interval/depth-point tables (e.g. `id, holeid, depth, temp_c`)
+* `_t1`: Collar / point / structural table (e.g. collars: `id, holeid, x, y, z, _z_on_terrain, maxdepth, trench`; structural disks: `id, x, y, z, dip, azimuth, polarity`; polylines: `id, c_index, x, y, z`)
+* `_t2`: Survey / segment table (e.g. surveys: `id, holeid, depth, dip, azimuth[, dogleg_severity]`, storing **positive-downward** dips such as `+90.0` for vertical down; polylines: `id, startindex, endindex, fid`)
+* `_t3`, `_t4`, ...: Imported interval (`c_from, c_to, litho`) or depth-point (`depth, temp_c`) tables
 * `_m__tN`: Per-row metadata (`id, import_date, status, collar_id`)
 * `_c__tN`: Change-tracking row IDs
 * Triggers (`_tN_INSERT_trig`, `_tN_UPDATE_trig`, `_tN_DELETE_trig`) maintain `_m__tN` status bitmasks (e.g. `status | 2048` on update).
 
-**Validation:** All `63 / 63` well collars in `27.lfdb:_t1` match `TGH_Hunt_Location_NDixie.csv` with **`0.0` error (bit-exact)**.
+**Validation:** All `63 / 63` N Dixie and `52 / 52` S Dixie well collars match their paired CSVs with **`0.0` error (bit-exact)**.
 
 ---
 
@@ -150,6 +166,6 @@ Standard **SQLite 3** database named after the owning `CollarTableBlock` / table
 | :--- | :--- | :--- |
 | **Legacy `.ara`** | Pending sample | Acquire pre-2013 ARANZ Geo `.ara` mesh/point sample and triage |
 | **Legacy `.lfm` / `.pl3`** | Pending sample | Acquire legacy Leapfrog Model / 3D Point Data sample |
-| **Older `.lfview` (`< 21.0`)** | Pending sample | Compare older viewer headers (e.g. `LFView-1x.x`) for schema differences |
-| **Older `.aproj` (`version < 3`)** | Pending sample | Check pre-Parquet `.lfdata` codecs (likely raw zlib/numpy before `pickle_plus_parquet`) |
-| **`.msh` variations** | Known baseline | Validate against GDR 1195 (`Laser_4100L_drift...msh`) and multi-attribute `.msh` files |
+| **Pre-2016 `.lfview` (`< 11.0`) / `.lfvi`** | Pending sample | Check Leapfrog Geo 1.x–2.x viewer exports (2013–2015) |
+| **Older `.aproj` (`version 1`)** | Pending sample | Check pre-Parquet / pre-HDF5 `.lfdata` codecs in 2013–2016 projects |
+| **Block Models (`BlockModelBlock`)** | Pending sample | Acquire public `.aproj` containing a mining regular/sub-blocked model |

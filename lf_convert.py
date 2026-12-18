@@ -268,27 +268,32 @@ def _require_pyvista():
         ) from exc
 
 
+def _native_array(arr) -> np.ndarray:
+    a = np.asarray(arr)
+    return np.ascontiguousarray(a, dtype=a.dtype.newbyteorder("="))
+
+
 def _make_pv_mesh(pv, verts: np.ndarray, faces: np.ndarray, point_data: dict | None = None):
     n_faces = len(faces)
     vtk_faces = np.hstack([np.full((n_faces, 1), 3, dtype=np.int32), faces.astype(np.int32)]).ravel()
-    mesh = pv.PolyData(verts, vtk_faces)
+    mesh = pv.PolyData(_native_array(verts), vtk_faces)
     for k, v in (point_data or {}).items():
         if len(v) == len(verts):
-            mesh.point_data[k] = np.asarray(v)
+            mesh.point_data[k] = _native_array(v)
     return mesh
 
 
 def _make_pv_lines(pv, verts: np.ndarray, segments: np.ndarray):
     n_segs = len(segments)
     vtk_lines = np.hstack([np.full((n_segs, 1), 2, dtype=np.int32), segments.astype(np.int32)]).ravel()
-    return pv.PolyData(verts, lines=vtk_lines)
+    return pv.PolyData(_native_array(verts), lines=vtk_lines)
 
 
 def _make_pv_points(pv, verts: np.ndarray, point_data: dict | None = None):
-    pts = pv.PolyData(verts)
+    pts = pv.PolyData(_native_array(verts))
     for k, v in (point_data or {}).items():
         if len(v) == len(verts):
-            pts.point_data[k] = np.asarray(v)
+            pts.point_data[k] = _native_array(v)
     return pts
 
 

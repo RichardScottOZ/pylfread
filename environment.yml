@@ -1,0 +1,17 @@
+name: leapfrog-re
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - numpy<2
+      - scipy
+      - pyarrow<20
+      - matplotlib
+      - requests
+      - pyvista
+      - geoh5py
+      - tables
+      - h5py

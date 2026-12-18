@@ -3,8 +3,10 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Unpacked & carved reverse-engineering outputs
+# Unpacked, extra downloaded archives, & carved reverse-engineering outputs
 leapfrog_samples/_unpacked/
+leapfrog_samples/GNS_*.zip
+leapfrog_samples/Borealis_*.zip
 carved_zlib/
 exported/
 *.obj
