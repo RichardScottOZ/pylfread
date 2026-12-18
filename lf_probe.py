@@ -37,10 +37,11 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
-TARGET_EXTS = {".lfview", ".lfvi", ".msh", ".lfproj", ".aproj", ".lfdb", ".lfdata", ".lfm", ".ara", ".pl3"}
+TARGET_EXTS = {".lfview", ".lfvi", ".lfsc", ".msh", ".lfproj", ".aproj", ".lfdb", ".lfdata", ".lfm", ".ara", ".pl3"}
 
 MAGIC_SIGNATURES = {
     b"\x81\x82\x83\x84LFView": "Leapfrog Viewer (.lfview)",
+    b"%Leapfrog-1.2\x00\x00\x00": "Legacy Leapfrog Encrypted Scene (.lfsc, %Leapfrog-1.2)",
     b"\x80\x81\x82\x84\x88\x90\xa0\xc0lfdata": "Leapfrog Result Blob (.lfdata)",
     b"PK\x03\x04": "ZIP archive",
     b"SQLite format 3\x00": "SQLite 3 database",
@@ -764,7 +765,7 @@ class LFViewArchive:
         self.root = ET.fromstring(self.raw[self.xml_off : self.xml_off + self.xml_len])
         self.version = self.root.attrib.get("version", "?")
         self.dt = self.root.find("data-table")
-        self.compression = self.dt.attrib.get("compression", "none") if self.dt is not None else "none"
+        self.compression = self.dt.attrib.get("compression", "auto") if self.dt is not None else "none"
         self.dt_index = {el.attrib["id"]: el for el in self.dt if "id" in el.attrib} if self.dt is not None else {}
 
     def read_raw_entry(self, entry_id: str) -> bytes:
@@ -772,7 +773,11 @@ class LFViewArchive:
         off = int(el.attrib["offset"])
         length = int(el.attrib["length"])
         chunk = self.raw[self.data_off + off : self.data_off + off + length]
-        if self.compression == "zlib" and el.tag != "pixels-data":
+        if el.tag == "pixels-data":
+            return chunk
+        if self.compression == "zlib":
+            return zlib.decompress(chunk)
+        if self.compression == "auto" and chunk[:2] in ZLIB_HEADERS:
             return zlib.decompress(chunk)
         return chunk
 
@@ -1017,14 +1022,15 @@ def lfview_info(path: Path) -> None:
         counts = Counter(el.tag for el in lfv.dt)
         print("  Data-table entries:", ", ".join(f"{k}={v}" for k, v in counts.most_common()))
 
-    scene = lfv.root.find("scene")
-    if scene is not None:
-        print(f"\n  Scene: {scene.findtext('name')!r}")
+    scenes = lfv.root.findall("scene")
+    print(f"\n  Scenes ({len(scenes)}):")
+    for s_idx, scene in enumerate(scenes):
+        print(f"\n  [Scene {s_idx}] {scene.findtext('name')!r}")
         bbox = scene.find("bbox")
         if bbox is not None:
-            print(f"  BBox : min=[{bbox.findtext('min')}]  max=[{bbox.findtext('max')}]")
+            print(f"    BBox : min=[{bbox.findtext('min')}]  max=[{bbox.findtext('max')}]")
         shapes = scene.findall("shape")
-        print(f"  Shapes ({len(shapes)}):")
+        print(f"    Shapes ({len(shapes)}):")
         for idx, sh in enumerate(shapes):
             name_el = sh.find("name")
             nm = "".join(name_el.itertext()).strip() if name_el is not None else "(unnamed)"
@@ -1046,7 +1052,7 @@ def lfview_info(path: Path) -> None:
                         tag_info += f", segs={int(n_s):,}"
                     tag_info += ")"
                 parts.append(tag_info)
-            print(f"    [{idx:02d}] {nm:42s} | {', '.join(parts)}")
+            print(f"      [{idx:02d}] {nm:42s} | {', '.join(parts)}")
 
 
 def _extract_lfview_vertex_scalars(lfv: LFViewArchive, geom_el, n_verts: int) -> dict:

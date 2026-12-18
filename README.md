@@ -18,6 +18,12 @@ Rendered directly in-memory with `lf_convert.lfview_to_pyvista()` and `lf_conver
 
 ![PyVista 3D renders of GNS Pukekohe LFView-18.0 and Borealis Bellemare Leapfrog Geo .aproj](examples/figures/pyvista_multi_edition_3d.png)
 
+### 2016 Cloncurry E1 Group IOCG Deposit (`LFView-11.0`, *Leapfrog Geo 3.0.0*, 238 Meshes)
+
+Extracted directly from Geological Society SP453.4 with original Leapfrog RGB colors and rendered in PyVista ([`examples/render_cloncurry_iocg.py`](examples/render_cloncurry_iocg.py)):
+
+![PyVista 3D render of 2016 Cloncurry E1 Group IOCG lithology, faults, and Cu-Au-Fe grade shells](examples/figures/cloncurry_iocg_2016_pyvista.png)
+
 ---
 
 ## 1. Format Triage & Version Lineage
@@ -27,11 +33,12 @@ Before writing custom parsers, separate already-solved formats from undocumented
 | Extension | Status | Notes |
 | :--- | :--- | :--- |
 | **`.msh`** | **Solved** | Leapfrog Binary Mesh. Already supported in open-source tools (**GemGIS**, **`leapfrogmshreader`**). Uses an ASCII/UTF-8 `[index]...[end]` header declaring arrays (`Location`, `Tri`), followed by raw binary arrays (typically starting at `end_of_[end] + 0x14`). |
-| **`.lfview`** | **Decoded** | Verified across **`LFView-11.0`, `14.0`, `18.0`, and `21.0` (2016–2023, Geo & Geothermal)**: 256-byte big-endian header (`81 82 83 84`), zlib data table (`float32` + `float64` `shift` centroids, `uint8/16/24` triangles, `rgb`, paged string lists, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
+| **`.lfview`** | **Decoded** | Verified across **12 years (`LFView-3.0`, `11.0`, `14.0`, `18.0`, `21.0`; 2011–2023; Hydro, Geo & Geothermal)**: 256-byte big-endian header (`81 82 83 84`), zlib data table (raw `float32`/`float64` in v3.0; `float64` `shift` centroids in v11+, `uint8/16/24` triangles, `rgb`, multi-scene slideshows, paged strings, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
 | **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`v2` & `v3`, `GI11` Geothermal & `LG10` Geo) linked via base32 `ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet` + PyTables HDF5/Blosc CArray) and `_tabledb/*.lfdb` SQLite databases. See [FORMATS.md](FORMATS.md). |
+| **`.lfsc`** | **Documented (Encrypted)** | Legacy 2012–2015 ARANZ Scene (`%Leapfrog-1.2\x00\x00\x00` 16-byte header + 128-bit block-cipher encrypted payload). Flagged automatically by `lf_probe.py triage`. |
 | **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format (pre-2013). |
 | **`.lfm`** / **`.pl3`** | **Target** | Legacy Leapfrog Model File / 3D Point Data format. |
-| **`.lfproj`** / older `.lfview` | **Target** | Older project and viewer revisions (`LFView < 21.0`, `.aproj < v3`). |
+| **`.aproj` (`v1`) / Block Models** | **Target** | Earlier `.aproj` v1 projects (pre-Parquet `.lfdata`) and mining block-model blocks. |
 
 ### Release Eras
 Leapfrog has roughly **25+ major releases** across four eras, though underlying binary layouts changed far less frequently than version numbers:

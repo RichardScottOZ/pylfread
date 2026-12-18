@@ -1,16 +1,19 @@
 # Leapfrog Binary Format Specifications (Clean-Room Findings)
 
-This document records verified clean-room binary specifications derived from public Leapfrog datasets spanning **2016–2023** across both **Leapfrog Geo** and **Leapfrog Geothermal**:
-* **DOE OpenEI GDR BRIDGE Dixie Valley** (`Leapfrog Geothermal 2022.1.1`, `.aproj` v2 & v3, `LFView-21.0`, `lfdata-1.0`)
-* **GNS Science NZ Pukekohe 3D Model** (`Leapfrog Geo 5.1.0`, `LFView-18.0`, paired with GOCAD `.ts` surfaces)
-* **Borealis Canada Bellemare 3D** (`Leapfrog Geo 2021.2.3`, `.aproj` v3, `lfdata-1.0` + PyTables HDF5 `.lfdata`)
-* **Historical Figshare `.lfview` headers & XML manifests** (`LFView-11.0` from `2016-04-28` *Leapfrog Geo 3.0.0* Cloncurry IOCG; `LFView-14.0` from `2017-09-13` *Leapfrog Geothermal 3.3.1* Taupo Volcanic Zone; `LFView-18.0` from `2020-02-06` *Leapfrog Geo 5.0.3*; `LFView-21.0` from `2022-11-14` *Leapfrog Geo 2022.1.0*)
+This document records verified clean-room binary specifications derived from public Leapfrog datasets spanning **2011–2023** across **Leapfrog Hydro**, **Leapfrog Geo**, and **Leapfrog Geothermal**:
+* **Wayback Archive — Christchurch-West Melton (`2011-07-13`)** (`Leapfrog Hydro 1.4.0 build 432`, **`LFView-3.0`**, 8 scenes)
+* **Wayback Archive — 2012 Example Scenes & 2015 Sunrise Dam** (**`.lfsc`**, `%Leapfrog-1.2`)
+* **Geological Society SP453.4 — Cloncurry E1 Group IOCG (`2016-04-28`)** (`Leapfrog Geo 3.0.0`, **`LFView-11.0`**, 238 meshes)
+* **NZJGG Figshare — Taupo Volcanic Zone (`2017-09-13`)** (`Leapfrog Geothermal 3.3.1`, **`LFView-14.0`**)
+* **GNS Science NZ — Pukekohe 3D Model (`2022`)** (`Leapfrog Geo 5.1.0`, **`LFView-18.0`**, paired with GOCAD `.ts`)
+* **Borealis Canada — Bellemare 3D (`2021–2025`)** (`Leapfrog Geo 2021.2.3`, `.aproj` v3, `lfdata-1.0` + PyTables HDF5 `.lfdata`)
+* **DOE OpenEI GDR — BRIDGE Dixie Valley (`2023`)** (`Leapfrog Geothermal 2022.1.1`, `.aproj` v2 & v3, **`LFView-21.0`**, `lfdata-1.0`)
 
 ---
 
-## 1. `.lfview` — Leapfrog Viewer Standalone Scene (`LFView-11.0` through `LFView-21.0`)
+## 1. `.lfview` — Leapfrog Viewer Standalone Scene (`LFView-3.0` through `LFView-21.0`)
 
-Verified byte-compatible across **four major versions (2016–2023)**: `LFView-11.0`, `LFView-14.0`, `LFView-18.0`, and `LFView-21.0`. Every version shares the same three-region layout:
+Verified byte-compatible across **12 years and five major versions (2011–2023)**: `LFView-3.0`, `LFView-11.0`, `LFView-14.0`, `LFView-18.0`, and `LFView-21.0`. Every version shares the exact same three-region layout:
 
 ```text
 +--------------------------------------------------+ 0x00000000
@@ -61,7 +64,17 @@ The manifest has three top-level sections:
 * **`<colourmap-data>`**: `zlib`-compressed `n-elements × 3` `uint8` RGB LUT (e.g. `1024 × 3 = 3072` bytes).
 * **`<pixels-data>`**: Uncompressed image payload (e.g. `encoding="png"`, starting directly with `\x89PNG\r\n\x1a\n`).
 
-### 1.4 Cross-Validation Results
+### 1.4 Historical `.lfview` Version Differences (2011–2023)
+
+| Version | Verified Sample (Generator & Date) | Notable Format Differences |
+| :--- | :--- | :--- |
+| **`LFView-3.0`** | Christchurch-West Melton (*Leapfrog Hydro 1.4.0*, `2011-07-13`) | `<data-table>` omits `compression="zlib"` attribute even though binary entries are `zlib`-compressed; `<array-data class="vector">` has **no `shift` centroid** (stores raw big-endian `float32` or `float64` UTM coords directly); supports multiple `<scene>` slideshow nodes and `<decals>` inside `<mesh>`. |
+| **`LFView-11.0`** | Cloncurry E1 IOCG (*Leapfrog Geo 3.0.0*, `2016-04-28`) | Explicit `<data-table compression="zlib">`; introduces `float64` `shift="sx sy sz"` centroid offsets on `float32` vectors; adds `uint8` and `uint24` triangle index buffers. |
+| **`LFView-14.0`** | Taupo Volcanic Zone (*Leapfrog Geothermal 3.3.1*, `2017-09-13`) | Adds `<stringlist-data>`, `<image>` / `<slicer-preset>`, and `class="rgb"` `uint8` vertex colors. |
+| **`LFView-18.0`** | Pukekohe (*Leapfrog Geo 5.1.0*, `2022`) & NZJGG (*Geo 5.0.3*, `2020`) | Adds `<paged-stringlist-data>` (chunked zlib string pages) and `<colourmap-data>` (`1024 × 3` RGB LUTs). |
+| **`LFView-21.0`** | Dixie Valley (*Geothermal 2022.1.1*, `2023`) & Figshare (*Geo 2022.1.0*, `2022`) | Full modern schema with `<selection><detail>` per-vertex numeric attributes (`Elevation`, `Temp_C`, etc.). |
+
+### 1.5 Cross-Validation Results
 * **N Dixie Topography (`LFView-21.0`, `249,994` verts, `497,988` tris, `uint24` indices)** vs `.lfdata` ground truth:
   * Triangles: **100% bit-exact match** (`497,988 / 497,988`).
   * Vertices: max abs error **`0.00048 m`** in X/Y (`float32` quantization over ~10 km radius around `shift`) and **`0.000000 m`** in Z.
@@ -160,12 +173,27 @@ Standard **SQLite 3** database named after the owning block ID (e.g. `27.lfdb`, 
 
 ---
 
-## 5. Open Targets (Next Reverse-Engineering Phases)
+## 5. `.lfsc` — Legacy Encrypted Leapfrog Scene (`%Leapfrog-1.2`, 2012–2015)
+
+Observed in pre-Geo/early-Geo ARANZ standalone scene samples (`2012_examplescenesmall.lfsc` = 841,376 B; `2015_SunriseDam.lfsc` = 194,672 B):
+
+| Offset | Size | Type | Description |
+| :--- | ---: | :--- | :--- |
+| `0x00` | 16 | `ascii` | Fixed magic banner: `%Leapfrog-1.2\x00\x00\x00` (`25 4c 65 61 70 66 72 6f 67 2d 31 2e 32 00 00 00`) |
+| `0x10` | EOF | `bytes` | **128-bit block-cipher encrypted payload** |
+
+**Forensic evidence:**
+* Payload length `(file_size - 16)` is an exact multiple of 16 bytes on every sample (`194,656 = 12,166 × 16`; `841,360 = 52,585 × 16`).
+* Uniform byte distribution across all 256 byte values (`7.89–7.97 bits/byte` across every 4 KB block), zero repeated 16-byte blocks (chained/IV mode such as CBC, not ECB), and no valid `zlib`/deflate/`gzip`/`bz2`/`lzma` stream at any offset.
+* **Clean-room status:** Encrypted container — cannot be decoded without the legacy ARANZ cipher key. Documented here so triage tools (`lf_probe.py`) flag it immediately rather than attempting fruitless decompression carving.
+
+---
+
+## 6. Open Targets (Next Reverse-Engineering Phases)
 
 | Format / Era | Status | Next Steps |
 | :--- | :--- | :--- |
 | **Legacy `.ara`** | Pending sample | Acquire pre-2013 ARANZ Geo `.ara` mesh/point sample and triage |
 | **Legacy `.lfm` / `.pl3`** | Pending sample | Acquire legacy Leapfrog Model / 3D Point Data sample |
-| **Pre-2016 `.lfview` (`< 11.0`) / `.lfvi`** | Pending sample | Check Leapfrog Geo 1.x–2.x viewer exports (2013–2015) |
 | **Older `.aproj` (`version 1`)** | Pending sample | Check pre-Parquet / pre-HDF5 `.lfdata` codecs in 2013–2016 projects |
 | **Block Models (`BlockModelBlock`)** | Pending sample | Acquire public `.aproj` containing a mining regular/sub-blocked model |

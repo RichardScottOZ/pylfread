@@ -7,6 +7,8 @@ __pycache__/
 leapfrog_samples/_unpacked/
 leapfrog_samples/GNS_*.zip
 leapfrog_samples/Borealis_*.zip
+leapfrog_samples/cloncurry_iocg_2016/
+leapfrog_samples/legacy_wayback/
 carved_zlib/
 exported/
 *.obj

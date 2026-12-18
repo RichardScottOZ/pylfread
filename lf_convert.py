@@ -44,36 +44,57 @@ import lf_probe
 # Internal geometry extraction helpers (normalized intermediate structs)
 # ---------------------------------------------------------------------------
 
-def _iter_lfview_items(lfv: lf_probe.LFViewArchive):
-    """Yield normalized geometry dicts from an LFViewArchive."""
-    scene = lfv.root.find("scene")
-    if scene is None:
+def _iter_lfview_items(lfv: lf_probe.LFViewArchive, scene_index: int | None = None):
+    """Yield normalized geometry dicts from an LFViewArchive.
+    If scene_index is None, deduplicates shapes across all <scene> elements (supporting multi-scene LFView-3.0).
+    """
+    scenes = lfv.root.findall("scene")
+    if not scenes:
         return
-    for idx, sh in enumerate(scene.findall("shape")):
-        name_el = sh.find("name")
-        name = "".join(name_el.itertext()).strip() if name_el is not None else f"shape_{idx:02d}"
-        for g in sh:
-            if g.tag == "mesh":
-                loc = g.find("locations/array")
-                fac = g.find("faces/array")
-                if loc is not None and fac is not None:
-                    verts = np.asarray(lfv.read_array(loc.attrib["idref"]), dtype=np.float64)
-                    faces = np.asarray(lfv.read_array(fac.attrib["idref"]), dtype=np.int32)
-                    pdata = lf_probe._extract_lfview_vertex_scalars(lfv, g, len(verts))
-                    yield {"kind": "mesh", "index": idx, "name": name, "verts": verts, "faces": faces, "point_data": pdata}
-            elif g.tag == "points":
-                loc = g.find("locations/array")
-                if loc is not None:
-                    verts = np.asarray(lfv.read_array(loc.attrib["idref"]), dtype=np.float64)
-                    pdata = lf_probe._extract_lfview_vertex_scalars(lfv, g, len(verts))
-                    yield {"kind": "points", "index": idx, "name": name, "verts": verts, "point_data": pdata}
-            elif g.tag == "lines":
-                loc = g.find("locations/array")
-                seg = g.find("segments/array")
-                if loc is not None and seg is not None:
-                    verts = np.asarray(lfv.read_array(loc.attrib["idref"]), dtype=np.float64)
-                    segs = np.asarray(lfv.read_array(seg.attrib["idref"]), dtype=np.int32)
-                    yield {"kind": "lines", "index": idx, "name": name, "verts": verts, "segments": segs, "point_data": {}}
+    selected = [scenes[scene_index]] if scene_index is not None else scenes
+    seen_geom_keys: set[tuple] = set()
+    global_idx = 0
+    for sc in selected:
+        for sh in sc.findall("shape"):
+            name_el = sh.find("name")
+            name = "".join(name_el.itertext()).strip() if name_el is not None else f"shape_{global_idx:02d}"
+            for g in sh:
+                if g.tag == "mesh":
+                    loc = g.find("locations/array")
+                    fac = g.find("faces/array")
+                    if loc is not None and fac is not None:
+                        gkey = ("mesh", name, loc.attrib["idref"], fac.attrib["idref"])
+                        if gkey in seen_geom_keys:
+                            continue
+                        seen_geom_keys.add(gkey)
+                        verts = np.asarray(lfv.read_array(loc.attrib["idref"]), dtype=np.float64)
+                        faces = np.asarray(lfv.read_array(fac.attrib["idref"]), dtype=np.int32)
+                        pdata = lf_probe._extract_lfview_vertex_scalars(lfv, g, len(verts))
+                        yield {"kind": "mesh", "index": global_idx, "name": name, "verts": verts, "faces": faces, "point_data": pdata}
+                        global_idx += 1
+                elif g.tag == "points":
+                    loc = g.find("locations/array")
+                    if loc is not None:
+                        gkey = ("points", name, loc.attrib["idref"])
+                        if gkey in seen_geom_keys:
+                            continue
+                        seen_geom_keys.add(gkey)
+                        verts = np.asarray(lfv.read_array(loc.attrib["idref"]), dtype=np.float64)
+                        pdata = lf_probe._extract_lfview_vertex_scalars(lfv, g, len(verts))
+                        yield {"kind": "points", "index": global_idx, "name": name, "verts": verts, "point_data": pdata}
+                        global_idx += 1
+                elif g.tag == "lines":
+                    loc = g.find("locations/array")
+                    seg = g.find("segments/array")
+                    if loc is not None and seg is not None:
+                        gkey = ("lines", name, loc.attrib["idref"], seg.attrib["idref"])
+                        if gkey in seen_geom_keys:
+                            continue
+                        seen_geom_keys.add(gkey)
+                        verts = np.asarray(lfv.read_array(loc.attrib["idref"]), dtype=np.float64)
+                        segs = np.asarray(lfv.read_array(seg.attrib["idref"]), dtype=np.int32)
+                        yield {"kind": "lines", "index": global_idx, "name": name, "verts": verts, "segments": segs, "point_data": {}}
+                        global_idx += 1
 
 
 def _iter_aproj_meshes(aproj_path: Path):
