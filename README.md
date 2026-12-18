@@ -33,6 +33,12 @@ Decoded directly from `Sandstone_3D.aproj` (`ResultKey2`, pre-Parquet `pickle_pl
 
 ![PyVista 3D render of WA GSWA Sandstone 3D crustal shear zones, greenstone belt, and VPmg geophysical inversion voxel grid](examples/figures/sandstone_3d_pyvista.png)
 
+### Fryer Guyot Seamount Ferromanganese Crust — Native Rotated Sub-Blocked Mining Model (`3.45M` Sub-Blocks, `39` Grade & Economic Columns)
+
+Decoded directly from `Fryer_Guyot_30.aproj` (`SubBlockedModelBlock` at `Az 90° / Dip 20°`, `5×5m × variable-Z` sub-blocks, `InlineDataKey` boolean economic filter, rendered as exact 3D rotated `VTK_HEXAHEDRON` blocks in PyVista and cross-validated to `0.0` error against the paired 921 MB `Block Model_30.csv`) via [`examples/render_fryer_guyot.py`](examples/render_fryer_guyot.py):
+
+![PyVista 3D render of Fryer Guyot rotated variable-Z sub-blocked mining model colored by Cobalt grade and economic USD block value](examples/figures/fryer_guyot_blockmodel_pyvista.png)
+
 ---
 
 ## 1. Format Triage & Version Lineage
@@ -43,11 +49,11 @@ Before writing custom parsers, separate already-solved formats from undocumented
 | :--- | :--- | :--- |
 | **`.msh`** | **Solved** | Leapfrog Binary Mesh. Already supported in open-source tools (**GemGIS**, **`leapfrogmshreader`**). Uses an ASCII/UTF-8 `[index]...[end]` header declaring arrays (`Location`, `Tri`), followed by raw binary arrays (typically starting at `end_of_[end] + 0x14`). |
 | **`.lfview`** | **Decoded** | Verified across **12 years (`LFView-3.0`, `11.0`, `14.0`, `18.0`, `21.0`; 2011–2023; Hydro, Geo & Geothermal)**: 256-byte big-endian header (`81 82 83 84`), zlib data table (raw `float32`/`float64` in v3.0; `float64` `shift` centroids in v11+, `uint8/16/24` triangles, `rgb`, multi-scene slideshows, paged strings, PNGs), and trailing UTF-8 XML manifest. See [FORMATS.md](FORMATS.md). |
-| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`v2` & `v3`, `GI11` Geothermal & `LG10` Geo) linked via base32 `ResultKey2`/`ResultKey3` IDs to `.lfdata` (`lfdata-1.0` `pickle_plus_parquet`, pre-Parquet `pickle_plus_arrays`, `buffer`, and PyTables HDF5/Blosc CArray), `ExternalGocadGridBlock` 3D voxel grids, and `_tabledb/*.lfdb` SQLite databases. See [FORMATS.md](FORMATS.md). |
+| **`.aproj`** (+ `.aproj_data/`) | **Decoded** | SQLite 3 ZODB project store (`v2` & `v3`, `GI11` Geothermal & `LG10` Geo) linked via base32 `ResultKey2`/`ResultKey3` & inline `InlineDataKey` blobs to `.lfdata` (`pickle_plus_parquet`, pre-Parquet `pickle_plus_arrays`, `buffer`, PyTables HDF5/Blosc), `ExternalGocadGridBlock` 3D voxel grids, native rotated variable-Z **`SubBlockedModelBlock`** mining models, and `_tabledb/*.lfdb` SQLite databases. See [FORMATS.md](FORMATS.md). |
 | **`.lfsc`** | **Documented (Encrypted)** | Legacy 2012–2015 ARANZ Scene (`%Leapfrog-1.2\x00\x00\x00` 16-byte header + 128-bit block-cipher encrypted payload). Flagged automatically by `lf_probe.py triage`. |
 | **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format (pre-2013). |
 | **`.lfm`** / **`.pl3`** | **Target** | Legacy Leapfrog Model File / 3D Point Data format. |
-| **`.aproj` (`v1`) / Native Block Models** | **Target** | Pre-2020 `.aproj` v1 projects and native mining regular/sub-blocked models (`BlockModelBlock`; imported 3D GOCAD voxel grids are already supported). |
+| **`.aproj` (`v1`) / Regular `BlockModelBlock`** | **Target** | Pre-2020 `.aproj` v1 projects and non-sub-blocked regular `BlockModelBlock` layouts (rotated sub-blocked mining models & 3D GOCAD voxel grids are already supported). |
 
 ### Release Eras
 Leapfrog has roughly **25+ major releases** across four eras, though underlying binary layouts changed far less frequently than version numbers:
@@ -161,7 +167,13 @@ scene.to_vtk("exported/vtk")             # Zero-dep VTK .vtp + .vtm
 scene.to_geoh5("exported/model.geoh5")   # Native Geoscience ANALYST .geoh5
 
 proj = AProj("N Dixie.aproj")
-proj.to_geoh5("exported/project.geoh5")  # Surfaces + Drillholes (dip converted)
+proj.to_geoh5("exported/project.geoh5")  # Surfaces + Drillholes (dip converted) + 3D Voxel Grids
+
+# Native rotated variable-Z sub-blocked mining block model
+bm = AProj("Fryer_Guyot_30.aproj").block_models()[0]
+vals, mask = bm.read_column("Co (%)")
+ug = bm.to_pyvista(columns=["Co (%)", "Value (USD/block)"], as_voxels=True)  # Exact rotated VTK_HEXAHEDRON
+bm.to_geoh5("exported/block_model.geoh5", columns=["Co (%)", "Value (USD/block)"])
 
 # Evaluate a FastRBF Solution3 (.lfdata) directly onto a 3D PyVista ImageData grid
 rbf = LFData("N Dixie.aproj_data/d/4aqaaaaaaaaa.lfdata")

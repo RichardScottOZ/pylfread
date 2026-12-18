@@ -289,3 +289,88 @@ def test_synthetic_lfdata_pickle_plus_arrays_and_buffer(tmp_path: Path):
     assert np.array_equal(lfd_pa._obj["location"], arr0)
     assert np.array_equal(lfd_pa._obj["tri"], arr1)
     assert scan_unseen(pa_path)["unseen"] == {}
+
+
+def test_synthetic_subblocked_rotated_voxels_and_inline_key(tmp_path: Path):
+    """Test rotated SubBlockedModelData (world = centroid + local @ R), InlineDataKey bytes, and _reconstruct."""
+    # 1. Verify inert numpy.core.multiarray._reconstruct decoding
+    orig = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    pkl_arr = pickle.dumps(orig, protocol=4)
+    inert_arr = lf_probe._InertUnpickler(io.BytesIO(pkl_arr)).load()
+    decoded_arr = lf_probe._extract_array_from_lfdata_node(inert_arr)
+    assert np.array_equal(decoded_arr, orig)
+
+    # 2. Build a 2-cell rotated SubBlockedModelData using pickle_plus_arrays + inline bytes column
+    magic = b"\x80\x81\x82\x84\x88\x90\xa0\xc0"
+
+    def _write_pa(path: Path | None, obj_dict_or_arr) -> bytes:
+        class _Ref:
+            def __init__(self, k: str):
+                self.k = k
+
+        class _P(pickle.Pickler):
+            def persistent_id(self, o):
+                return o.k if isinstance(o, _Ref) else None
+
+        arrs = []
+        def _pack(x):
+            if isinstance(x, np.ndarray):
+                k = f"array_{len(arrs)}"
+                arrs.append(x)
+                return _Ref(k)
+            if isinstance(x, tuple):
+                return tuple(_pack(i) for i in x)
+            return x
+
+        pbio = io.BytesIO()
+        _P(pbio, protocol=3).dump(_pack(obj_dict_or_arr))
+        buf = bytearray(magic + b"lfdata-1.0".ljust(24, b"\x00") + b"pickle_plus_arrays".ljust(32, b"\x00"))
+        buf.extend(pbio.getvalue())
+        for a in arrs:
+            rem = len(buf) % 16
+            if rem:
+                buf.extend(b"\x00" * (16 - rem))
+            abio = io.BytesIO()
+            np.save(abio, a, allow_pickle=False)
+            buf.extend(abio.getvalue())
+        raw = bytes(buf)
+        if path is not None:
+            path.write_bytes(raw)
+        return raw
+
+    centroids = np.array([[100.0, 200.0, -50.0], [100.0, 190.0, -50.0]], dtype=np.float64)
+    sizes = np.array([[10.0, 20.0, 4.0], [10.0, 20.0, 2.0]], dtype=np.float64)
+    c_path = tmp_path / "centroids.lfdata"
+    s_path = tmp_path / "sizes.lfdata"
+    _write_pa(c_path, centroids)
+    _write_pa(s_path, sizes)
+
+    # InlineDataKey-style bytes payload (values + status)
+    vals_inline = _write_pa(None, np.array([1.25], dtype=np.float64))
+    status_inline = _write_pa(None, np.array([0, 3], dtype=np.uint8))
+
+    bm = lf_convert.SubBlockedModelData(
+        name="SyntheticBM",
+        centroids_path=c_path,
+        sizes_path=s_path,
+        definition={"azimuth": 90.0, "dip": 0.0, "pitch": 0.0, "is_rotated": True, "rotation_matrix": orig},
+        column_specs={"Au": {"values": vals_inline, "status": status_inline}},
+        n_cells=2,
+    )
+    vals, mask = bm.read_column("Au")
+    assert mask.tolist() == [True, False]
+    assert vals[0] == pytest.approx(1.25)
+    assert np.isnan(vals[1])
+
+    pv = pytest.importorskip("pyvista")
+    ug = bm.to_pyvista(columns=["Au"], active_only=True, as_voxels=True)
+    assert ug.n_cells == 1
+    assert ug.n_points == 8
+    # Corner 0 = centroid + (-5, -10, -2) @ R; with R=[[0,-1,0],[1,0,0],[0,0,1]], (-5,-10,-2)@R = (-10, +5, -2)
+    assert np.allclose(ug.points[0], [90.0, 205.0, -52.0], atol=1e-9)
+
+    geoh5py = pytest.importorskip("geoh5py")
+    g5 = bm.to_geoh5(tmp_path / "syn_bm.geoh5", columns=["Au"], active_only=True)
+    with geoh5py.Workspace(g5, mode="r") as ws:
+        assert len(ws.objects) == 1
+        assert ws.objects[0].n_vertices == 1

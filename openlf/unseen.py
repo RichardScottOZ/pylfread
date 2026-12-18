@@ -45,13 +45,17 @@ KNOWN_APROJ_APPKEYS = {"GI11", "LG10"}
 KNOWN_LFDATA_CODECS = {"pickle_plus_parquet", "pickle_plus_arrays", "buffer", "pytables_blosc_carray"}
 KNOWN_LFDATA_ROOT_TYPES = {
     "FastRBF.objects.Mesh3",
+    "FastRBF.objects.PointList3",
     "FastRBF.objects.Solution3",
     "common.resultdb._storage._load_array",
     "common.params.Legend",
     "_desurvey.Desurveyor",
+    "_desurveyor.MultiHoleGeometry",
     "applibs.image_compression.CompressedImage",
     "lfio.feflow_io.feflow_grid.FeflowProblem",
     "section_stuff.sections.save_and_load.states.SectionState",
+    "subblockedmodel.SubBlockedModel",
+    "engine.estimation.variable_orientation.VectorFieldInterpolant",
     "numpy.core.numeric._frombuffer",
     "ndarray",
     "bytes",

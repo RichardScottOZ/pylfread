@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pylfread"
-version = "0.2.0"
+version = "0.3.0"
 description = "Clean-room Python reader, triage toolkit, and open-format converter (PyVista, VTK, GeoH5) for Leapfrog binary formats"
 readme = "README.md"
 license = "MIT"
@@ -36,6 +36,11 @@ dev = ["pytest>=8.0"]
 lf-probe = "lf_probe:main"
 lf-convert = "lf_convert:main"
 lf-unseen = "openlf.unseen:main"
+
+[project.urls]
+Homepage = "https://github.com/RichardScottOZ/pylfread"
+Repository = "https://github.com/RichardScottOZ/pylfread"
+Issues = "https://github.com/RichardScottOZ/pylfread/issues"
 
 [tool.setuptools]
 py-modules = ["lf_probe", "lf_convert", "fetch_leapfrog_samples"]

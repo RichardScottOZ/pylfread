@@ -190,3 +190,40 @@ def test_optional_sandstone_pickle_plus_arrays_and_voxel_grid(tmp_path: Path):
         bms = [o for o in ws.objects if isinstance(o, BlockModel)]
         assert len(bms) == 1
         assert bms[0].shape == (52, 88, 52)
+
+
+def test_optional_fryer_guyot_subblocked_model(tmp_path: Path):
+    ap = UNPACKED / "fryer_guyot/project/Fryer_Guyot_30/Fryer_Guyot_30.aproj"
+    if not ap.exists():
+        pytest.skip("Optional Mendeley Fryer Guyot sample not downloaded")
+    proj = AProj(ap)
+    assert proj.schema_version == 3
+    assert proj.app_key == "LG10"
+    assert scan_unseen(ap)["unseen"] == {}
+
+    bms = proj.block_models()
+    assert len(bms) == 1
+    bm = bms[0]
+    assert bm.n_cells == 3446557
+    assert bm.definition["azimuth"] == pytest.approx(90.0)
+    assert bm.definition["dip"] == pytest.approx(20.0)
+    assert len(bm.column_names) == 39
+
+    filt_col = next(c for c in bm.column_names if c.startswith("filter"))
+    econ_vals, econ_valid = bm.read_column(filt_col)
+    econ_mask = econ_vals & econ_valid
+    assert int(econ_valid.sum()) == 649123
+    assert int(econ_mask.sum()) == 77532
+
+    pv = pytest.importorskip("pyvista")
+    # Verify exact rotated corner 0 of cell 0 against Block Model_30.csv.txt minimum corner
+    m0 = np.zeros(bm.n_cells, dtype=bool)
+    m0[0] = True
+    ug0 = bm.to_pyvista(columns=[], mask=m0, as_voxels=True)
+    assert np.allclose(ug0.points[0], [632224.6218710068, 2279400.0, -1881.843358707318], atol=1e-6)
+
+    geoh5py = pytest.importorskip("geoh5py")
+    g5 = bm.to_geoh5(tmp_path / "fryer_econ.geoh5", columns=["Co (%)", "Value (USD/block)"], mask=econ_mask)
+    with geoh5py.Workspace(g5, mode="r") as ws:
+        assert len(ws.objects) == 1
+        assert ws.objects[0].n_vertices == 77532

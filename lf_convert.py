@@ -333,6 +333,337 @@ def _read_aproj_voxel_grids(aproj_path: Path) -> list[dict[str, Any]]:
     return results
 
 
+class SubBlockedModelData:
+    """Read-only handle to a Leapfrog SubBlockedModelBlock (rotated / variable-Z sub-blocked mining model)."""
+
+    def __init__(
+        self,
+        name: str,
+        centroids_path: Path,
+        sizes_path: Path | None,
+        definition: dict[str, Any],
+        column_specs: dict[str, dict[str, Any]],
+        n_cells: int | None = None,
+    ):
+        self.name = name
+        self._centroids_path = centroids_path
+        self._sizes_path = sizes_path
+        self.definition = definition
+        self._column_specs = column_specs
+        self._n_cells = n_cells
+        self._centroids_cache: np.ndarray | None = None
+        self._sizes_cache: np.ndarray | None = None
+
+    @property
+    def column_names(self) -> list[str]:
+        return list(self._column_specs.keys())
+
+    @property
+    def n_cells(self) -> int:
+        if self._n_cells is None:
+            self._n_cells = len(self.centroids())
+        return self._n_cells
+
+    def centroids(self) -> np.ndarray:
+        if self._centroids_cache is None:
+            _, _, node = lf_probe._load_lfdata_file(self._centroids_path)
+            arr = lf_probe._extract_array_from_lfdata_node(node)
+            self._centroids_cache = np.asarray(arr, dtype=np.float64)
+            self._n_cells = len(self._centroids_cache)
+        return self._centroids_cache
+
+    def sizes(self) -> np.ndarray | None:
+        if self._sizes_cache is None and self._sizes_path is not None and self._sizes_path.exists():
+            _, _, node = lf_probe._load_lfdata_file(self._sizes_path)
+            arr = lf_probe._extract_array_from_lfdata_node(node)
+            self._sizes_cache = np.asarray(arr, dtype=np.float64)
+        return self._sizes_cache
+
+    @staticmethod
+    def _load_source(src: Path | bytes):
+        if isinstance(src, (bytes, bytearray)):
+            _, _, obj = lf_probe._load_lfdata_bytes(bytes(src), label="<inline>")
+            return obj
+        _, _, obj = lf_probe._load_lfdata_file(src)
+        return obj
+
+    def read_column(self, name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Return (full_values, valid_mask) arrays of length n_cells for the named column."""
+        if name not in self._column_specs:
+            raise KeyError(f"Column {name!r} not found. Available: {self.column_names}")
+        spec = self._column_specs[name]
+        if "values_and_filter" in spec:
+            tup = self._load_source(spec["values_and_filter"])
+            vals = np.asarray(lf_probe._extract_array_from_lfdata_node(tup[0]))
+            mask = np.asarray(lf_probe._extract_array_from_lfdata_node(tup[1]), dtype=bool)
+        elif "values" in spec and "status" in spec:
+            vals = np.asarray(lf_probe._extract_array_from_lfdata_node(self._load_source(spec["values"])))
+            status = np.asarray(lf_probe._extract_array_from_lfdata_node(self._load_source(spec["status"])))
+            mask = status == 0
+        elif "values" in spec and "filter" in spec:
+            vals = np.asarray(lf_probe._extract_array_from_lfdata_node(self._load_source(spec["values"])))
+            mask = np.asarray(lf_probe._extract_array_from_lfdata_node(self._load_source(spec["filter"])), dtype=bool)
+        else:
+            raise ValueError(f"Unsupported column storage keys for {name!r}: {list(spec.keys())}")
+
+        n = len(mask)
+        if vals.dtype.kind == "f":
+            full = np.full(n, np.nan, dtype=vals.dtype)
+        elif vals.dtype.kind == "b":
+            full = np.zeros(n, dtype=bool)
+        else:
+            full = np.full(n, -1, dtype=vals.dtype)
+        if int(mask.sum()) == len(vals):
+            full[mask] = vals
+        elif len(vals) == n:
+            full = vals
+        return full, mask
+
+    def to_pyvista(
+        self,
+        columns: list[str] | None = None,
+        active_only: bool = True,
+        mask: np.ndarray | None = None,
+        as_voxels: bool = False,
+    ):
+        """Convert sub-blocked model cells into a pyvista.PolyData (centroids) or rotated
+        pyvista.UnstructuredGrid (VTK_HEXAHEDRON 3D boxes when as_voxels=True).
+        """
+        pv = _require_pyvista()
+        c = self.centroids()
+        s = self.sizes()
+        col_list = self.column_names if columns is None else list(columns)
+
+        loaded: dict[str, np.ndarray] = {}
+        any_valid = np.zeros(len(c), dtype=bool)
+        for cname in col_list:
+            vals, vmask = self.read_column(cname)
+            loaded[cname] = vals
+            any_valid |= vmask
+
+        if mask is not None:
+            sel = np.asarray(mask, dtype=bool)
+        elif active_only and col_list and any_valid.any():
+            sel = any_valid
+        else:
+            sel = np.ones(len(c), dtype=bool)
+
+        c_sel = c[sel]
+        s_sel = s[sel] if s is not None else None
+
+        if not as_voxels:
+            data = {}
+            if s_sel is not None:
+                data["dX"] = s_sel[:, 0]
+                data["dY"] = s_sel[:, 1]
+                data["dZ"] = s_sel[:, 2]
+            for cname, arr in loaded.items():
+                data[cname] = arr[sel]
+            return _make_pv_points(pv, c_sel, data)
+
+        if s_sel is None:
+            raise ValueError(f"{self.name}: cell sizes array is required for as_voxels=True")
+
+        # Build exact rotated VTK_HEXAHEDRON cells using world = centroid + local_offset @ R
+        R = self.definition.get("rotation_matrix")
+        if R is None:
+            R = np.eye(3, dtype=np.float64)
+        R = np.asarray(R, dtype=np.float64)
+
+        n = len(c_sel)
+        # 8 VTK_HEXAHEDRON local corners: bottom CCW (z=-0.5), top CCW (z=+0.5)
+        signs = np.array(
+            [
+                [-0.5, -0.5, -0.5],
+                [+0.5, -0.5, -0.5],
+                [+0.5, +0.5, -0.5],
+                [-0.5, +0.5, -0.5],
+                [-0.5, -0.5, +0.5],
+                [+0.5, -0.5, +0.5],
+                [+0.5, +0.5, +0.5],
+                [-0.5, +0.5, +0.5],
+            ],
+            dtype=np.float64,
+        )
+        # local_offsets: (n, 8, 3) -> rotate via @ R -> translate by c_sel
+        local_offs = s_sel[:, None, :] * signs[None, :, :]
+        world_pts = (local_offs @ R + c_sel[:, None, :]).reshape(n * 8, 3)
+
+        idx = np.arange(n * 8, dtype=np.int64).reshape(n, 8)
+        cells = np.hstack([np.full((n, 1), 8, dtype=np.int64), idx]).ravel()
+        celltypes = np.full(n, 12, dtype=np.uint8)  # VTK_HEXAHEDRON = 12
+        ug = pv.UnstructuredGrid(cells, celltypes, _native_array(world_pts))
+        ug.cell_data["dX"] = _native_array(s_sel[:, 0])
+        ug.cell_data["dY"] = _native_array(s_sel[:, 1])
+        ug.cell_data["dZ"] = _native_array(s_sel[:, 2])
+        for cname, arr in loaded.items():
+            ug.cell_data[cname] = _native_array(arr[sel])
+        return ug
+
+    def to_geoh5(
+        self,
+        out_geoh5: str | Path,
+        columns: list[str] | None = None,
+        active_only: bool = True,
+        mask: np.ndarray | None = None,
+    ) -> Path:
+        """Export sub-blocked model centroids + dX/dY/dZ + columns into a GeoH5 (.geoh5) Points object."""
+        Workspace, _, _, _, _, Points, _, _ = _require_geoh5py()
+        out = Path(out_geoh5)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            out.unlink()
+
+        c = self.centroids()
+        s = self.sizes()
+        col_list = self.column_names if columns is None else list(columns)
+        loaded: dict[str, np.ndarray] = {}
+        any_valid = np.zeros(len(c), dtype=bool)
+        for cname in col_list:
+            vals, vmask = self.read_column(cname)
+            loaded[cname] = vals
+            any_valid |= vmask
+
+        if mask is not None:
+            sel = np.asarray(mask, dtype=bool)
+        elif active_only and col_list and any_valid.any():
+            sel = any_valid
+        else:
+            sel = np.ones(len(c), dtype=bool)
+
+        pdata = {}
+        if s is not None:
+            pdata["dX"] = s[sel, 0]
+            pdata["dY"] = s[sel, 1]
+            pdata["dZ"] = s[sel, 2]
+        for cname, arr in loaded.items():
+            pdata[cname] = arr[sel]
+
+        with Workspace.create(out) as ws:
+            pts = Points.create(ws, name=self.name, vertices=c[sel])
+            _attach_geoh5_vertex_data(pts, pdata)
+        return out
+
+
+def _read_aproj_subblocked_models(aproj_path: Path) -> list[SubBlockedModelData]:
+    """Read native Leapfrog SubBlockedModelBlock(s) and their evaluated/calculated columns from .aproj."""
+    conn = sqlite3.connect(f"file:{aproj_path}?mode=ro", uri=True)
+    try:
+        objs = {oid: lf_probe._load_zodb_record(blob) for oid, blob in conn.execute("SELECT oid, data FROM data")}
+    finally:
+        conn.close()
+
+    proj_st = objs[1][1]
+    blocks_map = objs[proj_st["_blocks"][1]][1]["data"]
+    data_dir = aproj_path.with_name(aproj_path.name + "_data")
+
+    def _result_sources(b_st: dict) -> dict[str, Path | bytes]:
+        out: dict[str, Path | bytes] = {}
+        for v in b_st.values():
+            if isinstance(v, tuple) and len(v) >= 3 and v[0] == "OID" and "ResultStore" in repr(v[2]):
+                rs_st = objs[v[1]][1]
+                for rk_name, rk_obj in (rs_st.get("_ResultStore__result_keys") or {}).items():
+                    if not isinstance(rk_obj, lf_probe._InertObj):
+                        continue
+                    if "ResultKey" in rk_obj._name:
+                        kv = rk_obj.state.get("key") if isinstance(rk_obj.state, dict) else (
+                            rk_obj.args[0] if rk_obj.args and isinstance(rk_obj.args[0], int) else None
+                        )
+                        if isinstance(kv, int):
+                            fpath = data_dir / lf_probe.result_key_to_relpath(kv)
+                            if fpath.exists():
+                                out[rk_name] = fpath
+                    elif rk_obj._name == "InlineDataKey" and isinstance(rk_obj.state, dict):
+                        blob = rk_obj.state.get("_InlineDataKey__inline_data")
+                        if isinstance(blob, (bytes, bytearray)):
+                            out[rk_name] = bytes(blob)
+                break
+        return out
+
+    models_by_oid: dict[int, dict[str, Any]] = {}
+    col_blocks: list[tuple[str, dict, int]] = []
+
+    for bid, ref in sorted(blocks_map.items()):
+        if not (isinstance(ref, tuple) and ref[0] == "OID"):
+            continue
+        oid = ref[1]
+        b_cls, b_st = objs[oid]
+        if not isinstance(b_st, dict) or b_st.get("_deleted"):
+            continue
+        cls_name = b_cls.__name__.split(".")[-1] if isinstance(b_cls, type) else str(b_cls)
+        if cls_name == "SubBlockedModelBlock":
+            srcs = _result_sources(b_st)
+            cpath = srcs.get("irregular_grid_data_cell_centroids")
+            if not isinstance(cpath, Path):
+                continue
+            spath = srcs.get("irregular_grid_data_subblocked_cell_sizes")
+            defn_obj = b_st.get("_SubBlockedModelBlock__definition")
+            defn: dict[str, Any] = {
+                "n_subblocks": b_st.get("_SubBlockedModelBlock__n_subblocks"),
+                "variable_z": bool(b_st.get("_SubBlockedModelBlock__variable_z", False)),
+            }
+            if isinstance(defn_obj, lf_probe._InertObj) and isinstance(defn_obj.state, dict):
+                ds = defn_obj.state
+                rot_obj = ds.get("_BigBlockModelDefinition__rotation")
+                if isinstance(rot_obj, lf_probe._InertObj) and isinstance(rot_obj.state, dict):
+                    rs = rot_obj.state
+                    defn["azimuth"] = rs.get("azimuth", 0.0)
+                    defn["dip"] = rs.get("dip", 0.0)
+                    defn["pitch"] = rs.get("pitch", 0.0)
+                    defn["is_rotated"] = bool(rs.get("is_rotated", False))
+                    rmat = lf_probe._extract_array_from_lfdata_node(rs.get("matrix"))
+                    if rmat is not None:
+                        defn["rotation_matrix"] = np.asarray(rmat, dtype=np.float64)
+                for src_k, dst_k in (
+                    ("_BigBlockModelDefinition__block_size", "parent_block_size"),
+                    ("_BigBlockModelDefinition__size_in_blocks", "size_in_blocks"),
+                    ("_BigBlockModelDefinition__reference", "reference"),
+                ):
+                    arr = lf_probe._extract_array_from_lfdata_node(ds.get(src_k))
+                    if arr is not None:
+                        defn[dst_k] = np.asarray(arr)
+            meta = b_st.get("_SubBlockedModelBlock__metadata") or {}
+            n_cells = None
+            if isinstance(meta, dict) and "n_parent_blocks" in meta and "n_parent_blocks_split" in meta and "n_subblocks" in meta:
+                n_cells = int(meta["n_parent_blocks"]) - int(meta["n_parent_blocks_split"]) + int(meta["n_subblocks"])
+            models_by_oid[oid] = {
+                "name": b_st.get("label") or f"SubBlockedModel_{bid}",
+                "centroids_path": cpath,
+                "sizes_path": spath if isinstance(spath, Path) else None,
+                "definition": defn,
+                "n_cells": n_cells,
+                "columns": {},
+            }
+        elif cls_name.startswith("SubBlocked") and cls_name not in ("SubBlockedModelBlock", "SubBlockedModelAndValuesBlock", "SubBlockedNumericMultiEvaluationBlock"):
+            parent_ref = b_st.get("subblocked_model") or b_st.get("_SubBlockedCalculatedColumnBlock__subblock_model")
+            if isinstance(parent_ref, tuple) and len(parent_ref) >= 2 and parent_ref[0] == "OID":
+                col_blocks.append((cls_name, b_st, parent_ref[1]))
+
+    for cls_name, b_st, parent_oid in col_blocks:
+        m = models_by_oid.get(parent_oid)
+        if m is None:
+            continue
+        srcs = _result_sources(b_st)
+        if not (("values_and_filter" in srcs) or ("values" in srcs and ("status" in srcs or "filter" in srcs))):
+            continue
+        label = b_st.get("label") or cls_name
+        if label in m["columns"]:
+            label = f"{label}_{b_st.get('_uid', len(m['columns']))}"
+        m["columns"][label] = srcs
+
+    return [
+        SubBlockedModelData(
+            name=m["name"],
+            centroids_path=m["centroids_path"],
+            sizes_path=m["sizes_path"],
+            definition=m["definition"],
+            column_specs=m["columns"],
+            n_cells=m["n_cells"],
+        )
+        for m in models_by_oid.values()
+    ]
+
+
 def _parse_msh_arrays(msh_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Parse vertices (N, 3) and triangles (M, 3) from a standard Leapfrog .msh file."""
     raw = msh_path.read_bytes()
@@ -560,7 +891,13 @@ def _attach_geoh5_vertex_data(entity: Any, point_data: dict[str, np.ndarray]) ->
     for name, vals in (point_data or {}).items():
         arr = np.asarray(vals)
         if arr.ndim == 1:
-            payload[name] = {"association": "VERTEX", "values": arr.astype(np.float32 if arr.dtype.kind == "f" else np.int32)}
+            if arr.dtype.kind == "f":
+                cast = arr.astype(np.float32)
+            elif arr.dtype.kind == "b":
+                cast = arr.astype(np.int32)
+            else:
+                cast = arr.astype(np.int32)
+            payload[name] = {"association": "VERTEX", "values": cast}
     if payload:
         entity.add_data(payload)
 

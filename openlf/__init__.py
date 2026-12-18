@@ -9,4 +9,4 @@ from openlf.readers import AProj, LFData, LFView, MSH
 from openlf.unseen import scan_unseen
 
 __all__ = ["LFView", "AProj", "LFData", "MSH", "scan_unseen"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"

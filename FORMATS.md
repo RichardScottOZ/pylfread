@@ -8,6 +8,7 @@ This document records verified clean-room binary specifications derived from pub
 * **GNS Science NZ — Pukekohe 3D Model (`2022`)** (`Leapfrog Geo 5.1.0`, **`LFView-18.0`**, paired with GOCAD `.ts`)
 * **GSWA Western Australia — Sandstone 3D Geology (`2021–2024`)** (`Leapfrog Geo 2021.1.3`, `.aproj` v2, `ResultKey2`, pre-Parquet `pickle_plus_arrays` & `buffer` `.lfdata`, `ExternalGocadGridBlock` 3D VPmg inversion voxel grid)
 * **Borealis Canada — Bellemare 3D (`2021–2025`)** (`Leapfrog Geo 2021.2.3`, `.aproj` v3, `lfdata-1.0` + PyTables HDF5 `.lfdata`)
+* **Mendeley Data `j9mpp8svbm` — Fryer Guyot Ferromanganese Crust (`2023`)** (`Leapfrog Geo`, `.aproj` v3, native rotated variable-Z `SubBlockedModelBlock` with 3.45M sub-blocks, 39 evaluated/calculated columns, `InlineDataKey`, paired 921 MB ground-truth CSV)
 * **DOE OpenEI GDR — BRIDGE Dixie Valley (`2023`)** (`Leapfrog Geothermal 2022.1.1`, `.aproj` v2 & v3, **`LFView-21.0`**, `lfdata-1.0`)
 
 ---
@@ -109,9 +110,10 @@ Each `data.data` blob contains **two back-to-back Python Pickle Protocol 4 strea
 * `oid = 1`: `engine.project.LeapfrogProject` (`label`, `applicationKey`, `_blocks` → `PersistentMapping[block_id → Block]`, `extents`, etc.).
   * Observed `applicationKey` product codes: `'GI11'` = **Leapfrog Geothermal**, `'LG10'` = **Leapfrog Geo** (identical binary storage architecture).
 * Companion `.aproj_data/metadata.json` (present in Geo 2021.2+) stores CRS metadata (`coordinate_system`: `well_known_id`, `well_known_text`, `local_datum`, `unit`).
-* Each `Block` references an `engine.base.ResultStore` whose `_ResultStore__result_keys` maps logical names (e.g. `'mesh'`, `'interp'`, `'locations'`, `'centroids'`, `'values'`, `'filter_array'`, `'desurveyor'`) to either:
-  * **`common.resultdb.ResultKey2(key=<uint64>)`** (Geo 2021.1.3, schema `v2`; integer key stored in constructor `args[0]`), or
-  * **`common.resultdb.keys.ResultKey3(key=<uint64>, result_hash=<sha256_hex>)`** (Geo 2021.2+ / Geothermal 2022.1+; integer key stored in `state['key']`).
+* Each `Block` references an `engine.base.ResultStore` whose `_ResultStore__result_keys` maps logical names (e.g. `'mesh'`, `'interp'`, `'locations'`, `'centroids'`, `'values'`, `'filter_array'`, `'values_and_filter'`, `'status'`, `'desurveyor'`) to one of three key types:
+  * **`common.resultdb.ResultKey2(key=<uint64>)`** (Geo 2021.1.3, schema `v2`; integer key stored in constructor `args[0]`),
+  * **`common.resultdb.keys.ResultKey3(key=<uint64>, result_hash=<sha256_hex>)`** (Geo 2021.2+ / Geothermal 2022.1+; integer key stored in `state['key']`), or
+  * **`common.resultdb.keys.InlineDataKey(_InlineDataKey__inline_data=<bytes>, result_hash=<sha256_hex>)`** (small `lfdata-1.0` blobs stored inline directly inside the `.aproj` SQLite ZODB instead of on disk — observed for boolean filters such as `SubBlockedBooleanColumnBlock`).
 * Both `ResultKey2` and `ResultKey3` map to the exact same on-disk path inside `<Project>.aproj_data/` (verified across Sandstone 3D `260/260`, Dixie Valley `v2`/`v3`, and Bellemare Geo with 0 misses):
 
 ```python
@@ -148,6 +150,18 @@ Each `.lfdata` file stores one serialized calculation result behind a **64-byte 
 * **3D Geophysical Voxel Grids (`ExternalGocadGridBlock` + `ExternalGocadGridValuesBlock`):**
   * Parent block (`ExternalGocadGridBlock`) stores `centroids` (`float64[N, 3]`) in Fortran order (`X` fastest, then `Y`, then `Z` — matching VTK `ImageData` cell order directly; permute `(nx, ny, nz)` Fortran → `transpose(1, 0, 2)` C-order for GeoH5 `BlockModel`).
   * Child value blocks (`ExternalGocadGridValuesBlock`, linked via `gocadGrid` OID) store packed `values` (`float64[M]`) plus a `filter_array` (`bool[N]`, with `filter_array.sum() == M`) masking active cells vs padding/air (`NaN`). Verified on Sandstone 3D `'3D_geology'` (`52 × 88 × 52 = 237,952` cells, `187,616` active VPmg density/susceptibility voxels).
+* **Native Mining Sub-Blocked Models (`SubBlockedModelBlock` + Child Evaluation/Column Blocks):**
+  * Verified on Mendeley Fryer Guyot (`3,446,557` rotated `Az=90°, Dip=20°` variable-Z sub-blocks, `39` evaluated/calculated columns):
+  * Parent `SubBlockedModelBlock` stores `_SubBlockedModelBlock__definition` (`BigBlockModelDefinition`, containing `LeapfrogRotation` with `azimuth`, `dip`, `pitch`, and `3×3` world-to-local rotation matrix $R$, plus `parent_block_size`, `size_in_blocks`, `reference`), `_SubBlockedModelBlock__n_subblocks`, and `_SubBlockedModelBlock__variable_z`.
+  * Geometry `.lfdata` results on `SubBlockedModelBlock`:
+    * `irregular_grid_data_cell_centroids`: `float64[N, 3]` world-space cell centroids (bit-exact vs CSV export).
+    * `irregular_grid_data_subblocked_cell_sizes`: `float64[N, 3]` per-cell `(dX, dY, dZ)` in local rotated block coordinates (bit-exact vs CSV export).
+    * `irregular_grid_data_subblocked_cell_human_indices`: `uint16[6*N]` `(parent_i, parent_j, parent_k, sub_i, sub_j, sub_k)`.
+    * **Exact 3D corner formula:** Because `LeapfrogRotation.matrix` ($R$) stores the local `(X', Y', Z')` unit basis vectors as **rows**, any rotated 3D block corner is $\mathbf{p}_{\text{world}} = \mathbf{c} + (\pm \frac{dX}{2}, \pm \frac{dY}{2}, \pm \frac{dZ}{2}) \cdot R$ (verified to **`0.0` error** against `Block Model_30.csv.txt` minimum corner).
+  * Child column blocks (linked to parent `SubBlockedModelBlock` via `subblocked_model` or `_SubBlockedCalculatedColumnBlock__subblock_model`):
+    * `SubBlockedCategoryEvaluationBlock`, `SubBlockedNumericEvaluationBlock`, `SubBlockedNumericColumnBlock`: `values_and_filter` = `(values[M], valid_mask[N])`.
+    * `SubBlockedNumericSubEvaluationBlock` & `SubBlockedBooleanColumnBlock`: `values` (`ResultKey3` or `InlineDataKey`, length `M`) + `status` (`uint8[N]`, where `status == 0` marks valid cells and `status == 3` marks `OUT`/unassigned).
+  * **Cross-Validation (Fryer Guyot vs 921 MB `Block Model_30.csv`):** `0` OUT/NaN mismatches across 600 sampled rows (500 active crust blocks), `0.000e+00` error on `X`, `Y`, `dX`, `dY`, `Value (USD/block)`, `4.55e-13` on `Z`, `5.55e-17` on `dZ`, and exact match to the last printed CSV decimal digit across `Co`, `Cu`, `Ni`, `Mn`, `Density`, `Thickness`, `Rot2X`, and `Abundance`.
 * **Implicit RBF Interpolants (`FastRBF.objects.Solution3`):** State dict containing `centres` (`float64[N, 3]`), `coeffs` (`float64[N + D]`), `polybase` (`float64[3]`), `datamin`, `datamax`, `basicfunc` (e.g. `'biharm'`), `degree` (e.g. `1`), `version` (`'FastRBF V 1.4.2'`).
   * For 3D biharmonic (`basicfunc='biharm'`, `degree=1`), the scalar field evaluates as:
     $$f(\mathbf{x}) = \sum_{i=1}^{N} w_i \|\mathbf{x} - \mathbf{c}_i\|_2 + p_0 + p_1(x - x_0) + p_2(y - y_0) + p_3(z - z_0)$$
@@ -205,4 +219,4 @@ Observed in pre-Geo/early-Geo ARANZ standalone scene samples (`2012_examplescene
 | **Legacy `.ara`** | Pending sample | Acquire pre-2013 ARANZ Geo `.ara` mesh/point sample and triage |
 | **Legacy `.lfm` / `.pl3`** | Pending sample | Acquire legacy Leapfrog Model / 3D Point Data sample |
 | **Older `.aproj` (`version 1`)** | Pending sample | Check pre-2020 `.aproj` v1 schemas (pre-`pickle_plus_arrays` codecs) |
-| **Native Mining Block Models (`BlockModelBlock` / Sub-Blocked)** | Pending sample | Decode native mining regular/sub-blocked models (note: GOCAD 3D voxel grids via `ExternalGocadGridBlock` are now decoded & exportable to PyVista `ImageData` and GeoH5 `BlockModel`) |
+| **Regular Mining Block Models (`BlockModelBlock`)** | Pending sample | Verify non-sub-blocked `BlockModelBlock` layout (rotated variable-Z `SubBlockedModelBlock` & `ExternalGocadGridBlock` are now decoded & cross-validated) |

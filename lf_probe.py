@@ -720,10 +720,9 @@ def result_key_to_relpath(key_int: int) -> str:
     return f"{b32[0]}/{b32[1:]}.lfdata"
 
 
-def _load_lfdata_file(path: Path) -> tuple[str, str, object]:
-    raw = path.read_bytes()
+def _load_lfdata_bytes(raw: bytes, label: str = "<bytes>") -> tuple[str, str, object]:
     if not raw.startswith(b"\x80\x81\x82\x84\x88\x90\xa0\xc0"):
-        raise ValueError(f"{path.name}: unexpected .lfdata magic {raw[:8].hex()}")
+        raise ValueError(f"{label}: unexpected .lfdata magic {raw[:8].hex()}")
     version = raw[8:32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
     codec = raw[32:64].split(b"\x00", 1)[0].decode("ascii", errors="replace")
     if codec == "buffer":
@@ -752,6 +751,10 @@ def _load_lfdata_file(path: Path) -> tuple[str, str, object]:
             pos += abio.tell()
         obj = _resolve_persistent_arrays(obj, arrays)
     return version, codec, obj
+
+
+def _load_lfdata_file(path: Path) -> tuple[str, str, object]:
+    return _load_lfdata_bytes(path.read_bytes(), label=path.name)
 
 
 def _resolve_persistent_arrays(obj, arrays: dict[str, object], _seen: set[int] | None = None):
@@ -802,6 +805,16 @@ def _extract_array_from_lfdata_node(node):
             if isinstance(dtype_node.state, tuple) and len(dtype_node.state) > 1 and dtype_node.state[1] in ("<", ">", "|"):
                 endian = dtype_node.state[1]
             return np.frombuffer(buf, dtype=np.dtype(endian + dt_code if endian != "|" else dt_code)).reshape(shape)
+    if isinstance(node, _InertObj) and node._name == "_reconstruct" and isinstance(node.state, tuple) and len(node.state) == 5:
+        _, shape, dtype_node, is_fortran, raw_bytes = node.state
+        if isinstance(raw_bytes, (bytes, bytearray)) and isinstance(dtype_node, _InertObj) and dtype_node.args:
+            dt_code = dtype_node.args[0]
+            if isinstance(dt_code, str) and not dt_code.startswith("V"):
+                endian = "<"
+                if isinstance(dtype_node.state, tuple) and len(dtype_node.state) > 1 and dtype_node.state[1] in ("<", ">", "|"):
+                    endian = dtype_node.state[1]
+                dt = np.dtype(endian + dt_code if endian != "|" else dt_code)
+                return np.frombuffer(bytes(raw_bytes), dtype=dt).reshape(shape, order="F" if is_fortran else "C").copy()
     return None
 
 
