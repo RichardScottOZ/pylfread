@@ -9,4 +9,6 @@ carved_zlib/
 exported/
 *.obj
 *.ply
+*.vtp
+*.vtm
 triage_report.md

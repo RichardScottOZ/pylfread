@@ -846,6 +846,163 @@ def _write_ply_points(out_path: Path, verts) -> None:
             f.write(f"{v[0]} {v[1]} {v[2]}\n")
 
 
+def _vtk_b64_array(arr) -> str:
+    """Encode a contiguous little-endian NumPy array in VTK XML inline binary format (uint32 len + raw bytes)."""
+    import numpy as np
+
+    raw = np.ascontiguousarray(arr).tobytes()
+    header = struct.pack("<I", len(raw))
+    return base64.b64encode(header + raw).decode("ascii")
+
+
+def _write_vtp_polydata(
+    out_path: Path,
+    verts,
+    tris=None,
+    lines=None,
+    point_data: dict | None = None,
+) -> None:
+    """Write a standards-compliant VTK XML PolyData (.vtp) file (ParaView / PyVista compatible, float64)."""
+    import numpy as np
+
+    pts = np.asarray(verts, dtype="<f8").reshape(-1, 3)
+    n_pts = len(pts)
+    n_verts_cells = n_pts if (tris is None and lines is None) else 0
+    n_lines = len(lines) if lines is not None else 0
+    n_polys = len(tris) if tris is not None else 0
+
+    xml_lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian">',
+        '  <PolyData>',
+        f'    <Piece NumberOfPoints="{n_pts}" NumberOfVerts="{n_verts_cells}" NumberOfLines="{n_lines}" NumberOfStrips="0" NumberOfPolys="{n_polys}">',
+    ]
+
+    if point_data:
+        xml_lines.append('      <PointData>')
+        for name, vals in point_data.items():
+            a = np.asarray(vals)
+            if len(a) != n_pts:
+                continue
+            vtk_type, dt = ("Float64", "<f8") if a.dtype.kind == "f" else ("Int32", "<i4")
+            n_comp = a.shape[1] if a.ndim > 1 else 1
+            safe_name = name.replace('"', "'").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            xml_lines.append(
+                f'        <DataArray type="{vtk_type}" Name="{safe_name}" NumberOfComponents="{n_comp}" format="binary">'
+            )
+            xml_lines.append("          " + _vtk_b64_array(a.astype(dt)))
+            xml_lines.append('        </DataArray>')
+        xml_lines.append('      </PointData>')
+
+    xml_lines.extend([
+        '      <Points>',
+        '        <DataArray type="Float64" NumberOfComponents="3" format="binary">',
+        "          " + _vtk_b64_array(pts),
+        '        </DataArray>',
+        '      </Points>',
+    ])
+
+    if n_verts_cells > 0:
+        conn = np.arange(n_pts, dtype="<i4")
+        offs = np.arange(1, n_pts + 1, dtype="<i4")
+        xml_lines.extend([
+            '      <Verts>',
+            '        <DataArray type="Int32" Name="connectivity" format="binary">',
+            "          " + _vtk_b64_array(conn),
+            '        </DataArray>',
+            '        <DataArray type="Int32" Name="offsets" format="binary">',
+            "          " + _vtk_b64_array(offs),
+            '        </DataArray>',
+            '      </Verts>',
+        ])
+
+    if lines is not None and n_lines > 0:
+        conn = np.asarray(lines, dtype="<i4").reshape(-1)
+        offs = np.arange(2, 2 * n_lines + 1, 2, dtype="<i4")
+        xml_lines.extend([
+            '      <Lines>',
+            '        <DataArray type="Int32" Name="connectivity" format="binary">',
+            "          " + _vtk_b64_array(conn),
+            '        </DataArray>',
+            '        <DataArray type="Int32" Name="offsets" format="binary">',
+            "          " + _vtk_b64_array(offs),
+            '        </DataArray>',
+            '      </Lines>',
+        ])
+
+    if tris is not None and n_polys > 0:
+        conn = np.asarray(tris, dtype="<i4").reshape(-1)
+        offs = np.arange(3, 3 * n_polys + 1, 3, dtype="<i4")
+        xml_lines.extend([
+            '      <Polys>',
+            '        <DataArray type="Int32" Name="connectivity" format="binary">',
+            "          " + _vtk_b64_array(conn),
+            '        </DataArray>',
+            '        <DataArray type="Int32" Name="offsets" format="binary">',
+            "          " + _vtk_b64_array(offs),
+            '        </DataArray>',
+            '      </Polys>',
+        ])
+
+    xml_lines.extend([
+        '    </Piece>',
+        '  </PolyData>',
+        '</VTKFile>',
+    ])
+    out_path.write_text("\n".join(xml_lines) + "\n", encoding="utf-8")
+
+
+def _write_vtm_multiblock(out_path: Path, datasets: list[tuple[str, str]]) -> None:
+    """Write a VTK MultiBlock (.vtm) manifest referencing relative .vtp files."""
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<VTKFile type="vtkMultiBlockDataSet" version="1.0" byte_order="LittleEndian">',
+        '  <vtkMultiBlockDataSet>',
+    ]
+    for idx, (name, rel_file) in enumerate(datasets):
+        safe_name = name.replace('"', "'").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        lines.append(f'    <DataSet index="{idx}" name="{safe_name}" file="{rel_file}"/>')
+    lines.extend([
+        '  </vtkMultiBlockDataSet>',
+        '</VTKFile>',
+    ])
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def eval_fastrbf_solution3(lfdata_path: Path, query_points, batch_size: int = 1024):
+    """Evaluate a FastRBF.objects.Solution3 (.lfdata) 3D biharmonic RBF interpolant at query_points (M, 3)."""
+    import numpy as np
+
+    _, _, obj = _load_lfdata_file(lfdata_path)
+    if not (isinstance(obj, _InertObj) and obj._name == "Solution3" and isinstance(obj.state, dict)):
+        raise ValueError(f"{lfdata_path.name} is not a FastRBF.objects.Solution3 file")
+    st = obj.state
+    if st.get("basicfunc") != "biharm":
+        raise NotImplementedError(f"Unsupported FastRBF basicfunc: {st.get('basicfunc')!r}")
+    centres = _extract_array_from_lfdata_node(st["centres"]).astype(np.float64)
+    coeffs = _extract_array_from_lfdata_node(st["coeffs"]).astype(np.float64)
+    polybase = _extract_array_from_lfdata_node(st["polybase"]).astype(np.float64)
+    degree = int(st.get("degree", 1))
+
+    n = len(centres)
+    w = coeffs[:n]
+    p = coeffs[n:]
+    q = np.asarray(query_points, dtype=np.float64).reshape(-1, 3)
+    out = np.empty(len(q), dtype=np.float64)
+
+    for start in range(0, len(q), batch_size):
+        chunk = q[start : start + batch_size]
+        diff = chunk[:, None, :] - centres[None, :, :]
+        dists = np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
+        val = dists @ w
+        if degree == 0 and len(p) >= 1:
+            val += p[0]
+        elif degree == 1 and len(p) >= 4:
+            val += p[0] + (chunk - polybase) @ p[1:4]
+        out[start : start + batch_size] = val
+    return out
+
+
 def lfview_info(path: Path) -> None:
     lfv = LFViewArchive(path)
     print(f"=== LFVIEW INFO: {path.name} ({len(lfv.raw):,} bytes) ===")
@@ -892,12 +1049,37 @@ def lfview_info(path: Path) -> None:
             print(f"    [{idx:02d}] {nm:42s} | {', '.join(parts)}")
 
 
-def lfview_export(path: Path, out_dir: Path, include_images: bool = False) -> None:
+def _extract_lfview_vertex_scalars(lfv: LFViewArchive, geom_el, n_verts: int) -> dict:
+    scalars = {}
+    sel = geom_el.find("selection")
+    if sel is None:
+        return scalars
+    for det in sel.findall("detail"):
+        dname = det.findtext("name") or ""
+        num = det.find("value/numeric")
+        if num is None or not dname:
+            continue
+        per = num.findtext("per") or ""
+        arr_el = num.find("array")
+        if arr_el is not None and per in ("vertex", "point", "primitive"):
+            try:
+                arr = lfv.read_array(arr_el.attrib["idref"])
+                if len(arr) == n_verts:
+                    scalars[dname] = arr
+            except Exception:
+                pass
+    return scalars
+
+
+def lfview_export(path: Path, out_dir: Path, include_images: bool = False, fmt: str = "obj") -> None:
     lfv = LFViewArchive(path)
     out_dir.mkdir(parents=True, exist_ok=True)
     scene = lfv.root.find("scene")
     exported = 0
-    print(f"=== LFVIEW EXPORT: {path.name} -> {out_dir} ===")
+    vtm_entries: list[tuple[str, str]] = []
+    want_obj = fmt in ("obj", "all")
+    want_vtp = fmt in ("vtp", "all")
+    print(f"=== LFVIEW EXPORT ({fmt}): {path.name} -> {out_dir} ===")
     if scene is not None:
         for idx, sh in enumerate(scene.findall("shape")):
             name_el = sh.find("name")
@@ -910,28 +1092,57 @@ def lfview_export(path: Path, out_dir: Path, include_images: bool = False) -> No
                     if loc is not None and fac is not None:
                         verts = lfv.read_array(loc.attrib["idref"])
                         faces = lfv.read_array(fac.attrib["idref"])
-                        out_p = out_dir / f"{slug}.obj"
-                        _write_obj_mesh(out_p, verts, faces)
-                        print(f"  [MESH  ] {out_p.name} ({len(verts):,} verts, {len(faces):,} tris)")
-                        exported += 1
+                        if want_obj:
+                            out_p = out_dir / f"{slug}.obj"
+                            _write_obj_mesh(out_p, verts, faces)
+                            print(f"  [MESH  ] {out_p.name} ({len(verts):,} verts, {len(faces):,} tris)")
+                            exported += 1
+                        if want_vtp:
+                            pdata = _extract_lfview_vertex_scalars(lfv, g, len(verts))
+                            out_v = out_dir / f"{slug}.vtp"
+                            _write_vtp_polydata(out_v, verts, tris=faces, point_data=pdata)
+                            vtm_entries.append((nm, out_v.name))
+                            extra = f", attrs={list(pdata.keys())}" if pdata else ""
+                            print(f"  [VTP   ] {out_v.name} ({len(verts):,} verts, {len(faces):,} tris{extra})")
+                            exported += 1
                 elif g.tag == "points":
                     loc = g.find("locations/array")
                     if loc is not None:
                         verts = lfv.read_array(loc.attrib["idref"])
-                        out_p = out_dir / f"{slug}.ply"
-                        _write_ply_points(out_p, verts)
-                        print(f"  [POINTS] {out_p.name} ({len(verts):,} pts)")
-                        exported += 1
+                        if want_obj:
+                            out_p = out_dir / f"{slug}.ply"
+                            _write_ply_points(out_p, verts)
+                            print(f"  [POINTS] {out_p.name} ({len(verts):,} pts)")
+                            exported += 1
+                        if want_vtp:
+                            pdata = _extract_lfview_vertex_scalars(lfv, g, len(verts))
+                            out_v = out_dir / f"{slug}.vtp"
+                            _write_vtp_polydata(out_v, verts, point_data=pdata)
+                            vtm_entries.append((nm, out_v.name))
+                            extra = f", attrs={list(pdata.keys())}" if pdata else ""
+                            print(f"  [VTP   ] {out_v.name} ({len(verts):,} pts{extra})")
+                            exported += 1
                 elif g.tag == "lines":
                     loc = g.find("locations/array")
                     seg = g.find("segments/array")
                     if loc is not None and seg is not None:
                         verts = lfv.read_array(loc.attrib["idref"])
                         segs = lfv.read_array(seg.attrib["idref"])
-                        out_p = out_dir / f"{slug}_lines.obj"
-                        _write_obj_lines(out_p, verts, segs)
-                        print(f"  [LINES ] {out_p.name} ({len(verts):,} verts, {len(segs):,} segs)")
-                        exported += 1
+                        if want_obj:
+                            out_p = out_dir / f"{slug}_lines.obj"
+                            _write_obj_lines(out_p, verts, segs)
+                            print(f"  [LINES ] {out_p.name} ({len(verts):,} verts, {len(segs):,} segs)")
+                            exported += 1
+                        if want_vtp:
+                            out_v = out_dir / f"{slug}_lines.vtp"
+                            _write_vtp_polydata(out_v, verts, lines=segs)
+                            vtm_entries.append((nm, out_v.name))
+                            print(f"  [VTP   ] {out_v.name} ({len(verts):,} verts, {len(segs):,} segs)")
+                            exported += 1
+    if want_vtp and vtm_entries:
+        vtm_path = out_dir / f"{_sanitize_filename(path.stem)}.vtm"
+        _write_vtm_multiblock(vtm_path, vtm_entries)
+        print(f"  [VTM   ] {vtm_path.name} ({len(vtm_entries)} blocks)")
     if include_images and lfv.dt is not None:
         img_dir = out_dir / "images"
         img_dir.mkdir(exist_ok=True)
@@ -1001,12 +1212,15 @@ def aproj_info(path: Path) -> None:
         print(f"    [{bid:4d}] {cls_name:24s} | {blabel!r:28s} -> {summary}")
 
 
-def aproj_export(path: Path, out_dir: Path) -> None:
+def aproj_export(path: Path, out_dir: Path, fmt: str = "obj") -> None:
     version, label, app_key, data_dir, _, blocks = _inspect_aproj_blocks(path)
     if not data_dir.exists():
         raise FileNotFoundError(f"Expected companion data directory not found: {data_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"=== APROJ EXPORT: {path.name} ({label}) -> {out_dir} ===")
+    want_obj = fmt in ("obj", "all")
+    want_vtp = fmt in ("vtp", "all")
+    vtm_entries: list[tuple[str, str]] = []
+    print(f"=== APROJ EXPORT ({fmt}): {path.name} ({label}) -> {out_dir} ===")
 
     exported_meshes = 0
     seen_files: set[str] = set()
@@ -1025,10 +1239,28 @@ def aproj_export(path: Path, out_dir: Path) -> None:
                 if verts is not None and tris is not None:
                     seen_files.add(rel)
                     slug = _sanitize_filename(f"{bid:04d}_{cls_name}_{blabel}_{rk_name}")
-                    out_obj = out_dir / f"{slug}.obj"
-                    _write_obj_mesh(out_obj, verts, tris)
-                    print(f"  [MESH ] {out_obj.name} ({len(verts):,} verts, {len(tris):,} tris)")
+                    if want_obj:
+                        out_obj = out_dir / f"{slug}.obj"
+                        _write_obj_mesh(out_obj, verts, tris)
+                        print(f"  [MESH ] {out_obj.name} ({len(verts):,} verts, {len(tris):,} tris)")
+                    if want_vtp:
+                        pdata = {}
+                        for aname, aobj in (obj.state.get("attr") or {}).items():
+                            if isinstance(aobj, _InertObj) and isinstance(aobj.state, dict):
+                                aval = _extract_array_from_lfdata_node(aobj.state.get("value"))
+                                if aval is not None and len(aval) == len(verts):
+                                    pdata[aname] = aval
+                        out_vtp = out_dir / f"{slug}.vtp"
+                        _write_vtp_polydata(out_vtp, verts, tris=tris, point_data=pdata)
+                        vtm_entries.append((f"{cls_name}: {blabel} ({rk_name})", out_vtp.name))
+                        extra = f", attrs={list(pdata.keys())}" if pdata else ""
+                        print(f"  [VTP  ] {out_vtp.name} ({len(verts):,} verts, {len(tris):,} tris{extra})")
                     exported_meshes += 1
+
+    if want_vtp and vtm_entries:
+        vtm_path = out_dir / f"{_sanitize_filename(label)}.vtm"
+        _write_vtm_multiblock(vtm_path, vtm_entries)
+        print(f"  [VTM  ] {vtm_path.name} ({len(vtm_entries)} blocks)")
 
     # Export _tabledb/*.lfdb tables to CSV
     tabledb = data_dir / "_tabledb"
@@ -1135,17 +1367,19 @@ def main() -> None:
     p_lfvi = sub.add_parser("lfview-info", help="Inspect header, data-table, and scene shapes of a .lfview file")
     p_lfvi.add_argument("file", type=Path)
 
-    p_lfve = sub.add_parser("lfview-export", help="Export meshes (.obj), points (.ply), lines (.obj) from .lfview")
+    p_lfve = sub.add_parser("lfview-export", help="Export meshes, points, and lines from .lfview (.obj/.ply and/or VTK .vtp+.vtm)")
     p_lfve.add_argument("file", type=Path)
     p_lfve.add_argument("--out", type=Path, default=Path("exported_lfview"))
+    p_lfve.add_argument("--format", choices=["obj", "vtp", "all"], default="vtp", help="Output geometry format (default: vtp)")
     p_lfve.add_argument("--images", action="store_true", help="Also export embedded PNG icons/textures")
 
     p_api = sub.add_parser("aproj-info", help="Safely inspect .aproj (SQLite/ZODB) blocks and .lfdata links")
     p_api.add_argument("file", type=Path)
 
-    p_ape = sub.add_parser("aproj-export", help="Export Mesh3 .lfdata blocks (.obj) and _tabledb/*.lfdb tables (.csv)")
+    p_ape = sub.add_parser("aproj-export", help="Export Mesh3 .lfdata blocks (.vtp/.obj) and _tabledb/*.lfdb tables (.csv)")
     p_ape.add_argument("file", type=Path)
     p_ape.add_argument("--out", type=Path, default=Path("exported_aproj"))
+    p_ape.add_argument("--format", choices=["obj", "vtp", "all"], default="vtp", help="Output geometry format (default: vtp)")
 
     p_lfdi = sub.add_parser("lfdata-info", help="Safely inspect a single .lfdata file")
     p_lfdi.add_argument("file", type=Path)
@@ -1198,11 +1432,11 @@ def main() -> None:
     elif args.cmd == "lfview-info":
         lfview_info(args.file)
     elif args.cmd == "lfview-export":
-        lfview_export(args.file, args.out, include_images=args.images)
+        lfview_export(args.file, args.out, include_images=args.images, fmt=args.format)
     elif args.cmd == "aproj-info":
         aproj_info(args.file)
     elif args.cmd == "aproj-export":
-        aproj_export(args.file, args.out)
+        aproj_export(args.file, args.out, fmt=args.format)
     elif args.cmd == "lfdata-info":
         lfdata_info(args.file)
     elif args.cmd == "carve-zlib":

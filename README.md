@@ -1,6 +1,16 @@
 # Leapfrog Legacy Binary Format Reverse-Engineering Toolkit
 
-A Python toolkit and methodology for triaging, carving, and reverse-engineering legacy ARANZ Geo / Seequent Leapfrog binary formats (`.ara`, `.lfm`, `.lfview`, `.lfproj`, and `.msh`).
+A Python toolkit and methodology for triaging, carving, and reverse-engineering legacy ARANZ Geo / Seequent Leapfrog binary formats (`.ara`, `.lfm`, `.lfview`, `.aproj`, `.lfdata`, `.lfdb`, and `.msh`).
+
+## Showcase: Clean-Room Extraction & Verification (Dixie Valley Test Set)
+
+All figures below were generated **without any Leapfrog software** directly from the public DOE OpenEI GDR Dixie Valley bundle ([`examples/render_dixie_showcase.py`](examples/render_dixie_showcase.py)):
+
+![Clean-room 3D extraction of N Dixie and S Dixie .lfview models](examples/figures/dixie_3d_overview.png)
+
+![Clean-room FastRBF Solution3 implicit cross-section vs Leapfrog exported isosurface meshes](examples/figures/dixie_fastrbf_cross_section.png)
+
+![Quantitative validation: .lfview vs .lfdata, .lfdb vs CSV, and FastRBF Solution3 residuals](examples/figures/dixie_validation_summary.png)
 
 ---
 
@@ -81,18 +91,21 @@ python fetch_leapfrog_samples.py --download --max-mb 150
 python fetch_leapfrog_samples.py --include-paired --download --max-mb 150
 ```
 
-### Step 2: Inspect & Export Decoded Formats
+### Step 2: Inspect, Export (VTK `.vtp`/`.vtm` or `.obj`), & Reproduce Plots
 ```bash
-# Inspect and export a .lfview scene (meshes -> .obj, points -> .ply, lines -> .obj)
+# Inspect and export a .lfview scene to ParaView/PyVista VTK (.vtp + .vtm) or .obj/.ply
 python lf_probe.py lfview-info "path/to/model.lfview"
-python lf_probe.py lfview-export "path/to/model.lfview" --out exported/lfview --images
+python lf_probe.py lfview-export "path/to/model.lfview" --out exported/lfview --format vtp --images
 
-# Safely inspect and export a .aproj project + .aproj_data/ (.lfdata + _tabledb/*.lfdb)
+# Safely inspect and export a .aproj project + .aproj_data/ (.lfdata -> .vtp/.obj, _tabledb/*.lfdb -> .csv)
 python lf_probe.py aproj-info "path/to/project.aproj"
-python lf_probe.py aproj-export "path/to/project.aproj" --out exported/aproj
+python lf_probe.py aproj-export "path/to/project.aproj" --out exported/aproj --format vtp
 
 # Safely inspect an individual .lfdata blob (Mesh3, FastRBF Solution3, Parquet arrays)
 python lf_probe.py lfdata-info "path/to/result.lfdata"
+
+# Reproduce the showcase 3D, FastRBF cross-section, and validation figures
+python examples/render_dixie_showcase.py
 ```
 
 See [FORMATS.md](FORMATS.md) for the verified byte-level format specifications and validation benchmarks.
