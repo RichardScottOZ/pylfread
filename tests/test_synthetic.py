@@ -374,3 +374,30 @@ def test_synthetic_subblocked_rotated_voxels_and_inline_key(tmp_path: Path):
     with geoh5py.Workspace(g5, mode="r") as ws:
         assert len(ws.objects) == 1
         assert ws.objects[0].n_vertices == 1
+
+
+def test_synthetic_2d_grid_roundtrip(tmp_path: Path):
+    """Test Grid2DData North-top (ny, nx) -> PyVista ImageData and GeoH5 Grid2D export."""
+    # 3 cols (nx=3) x 2 rows (ny=2); row 0 = North, row 1 = South
+    band = np.array([[10.0, 20.0, 30.0], [1.0, 2.0, 3.0]], dtype=np.float64)
+    g2 = lf_convert.Grid2DData(
+        name="TMI_test",
+        shape=(3, 2),
+        origin=(100.0, 200.0, 0.0),
+        spacing=(10.0, 20.0),
+        rotation_deg=0.0,
+        bands={"TMI": band},
+    )
+    pv = pytest.importorskip("pyvista")
+    img = g2.to_pyvista()
+    assert img.dimensions == (4, 3, 1)
+    # Flipped South-up: [1, 2, 3, 10, 20, 30]
+    assert np.allclose(img.cell_data["TMI"], [1.0, 2.0, 3.0, 10.0, 20.0, 30.0])
+
+    geoh5py = pytest.importorskip("geoh5py")
+    g5 = g2.to_geoh5(tmp_path / "tmi.geoh5")
+    with geoh5py.Workspace(g5, mode="r") as ws:
+        assert len(ws.objects) == 1
+        ent = ws.objects[0]
+        assert ent.shape == (3, 2)
+        assert np.allclose(ent.children[0].values, [1.0, 2.0, 3.0, 10.0, 20.0, 30.0])

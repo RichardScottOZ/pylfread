@@ -508,7 +508,7 @@ class SubBlockedModelData:
         mask: np.ndarray | None = None,
     ) -> Path:
         """Export sub-blocked model centroids + dX/dY/dZ + columns into a GeoH5 (.geoh5) Points object."""
-        Workspace, _, _, _, _, Points, _, _ = _require_geoh5py()
+        Workspace, _, _, _, _, Points, _, _, _ = _require_geoh5py()
         out = Path(out_geoh5)
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.exists():
@@ -664,6 +664,198 @@ def _read_aproj_subblocked_models(aproj_path: Path) -> list[SubBlockedModelData]
     ]
 
 
+class Grid2DData:
+    """Read-only handle to a Leapfrog TwoDGridBlock (2D geophysical/geochemical raster grid)."""
+
+    def __init__(
+        self,
+        name: str,
+        shape: tuple[int, int],
+        origin: tuple[float, float, float],
+        spacing: tuple[float, float],
+        rotation_deg: float,
+        bands: dict[str, np.ndarray],
+    ):
+        self.name = name
+        self.shape = shape  # (nx, ny)
+        self.origin = origin  # (x_sw, y_sw, z)
+        self.spacing = spacing  # (dx, dy) positive
+        self.rotation_deg = rotation_deg
+        self.bands = bands  # band_name -> float64 (ny, nx) row 0 = North
+
+    @property
+    def band_names(self) -> list[str]:
+        return list(self.bands.keys())
+
+    def to_pyvista(self):
+        """Convert 2D grid into a georeferenced pyvista.ImageData (dims = (nx+1, ny+1, 1))."""
+        pv = _require_pyvista()
+        nx, ny = self.shape
+        dx, dy = self.spacing
+        grid = pv.ImageData(
+            dimensions=(nx + 1, ny + 1, 1),
+            spacing=(dx, dy, 1.0),
+            origin=self.origin,
+        )
+        for bname, arr in self.bands.items():
+            # Flip North-top (ny, nx) -> South-bottom for VTK ImageData cell ordering
+            grid.cell_data[bname] = _native_array(arr[::-1, :].ravel(order="C"))
+        return grid
+
+    def to_geoh5(self, out_geoh5: str | Path) -> Path:
+        """Export 2D grid into a standalone GeoH5 (.geoh5) Grid2D workspace."""
+        Workspace, _, _, _, _, _, _, _, Grid2D = _require_geoh5py()
+        out = Path(out_geoh5)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            out.unlink()
+        nx, ny = self.shape
+        dx, dy = self.spacing
+        with Workspace.create(out) as ws:
+            g = Grid2D.create(
+                ws,
+                name=self.name,
+                origin=list(self.origin),
+                u_count=nx,
+                v_count=ny,
+                u_cell_size=dx,
+                v_cell_size=dy,
+                rotation=self.rotation_deg,
+                dip=0.0,
+            )
+            payload = {
+                bname: {"association": "CELL", "values": arr[::-1, :].ravel(order="C").astype(np.float32)}
+                for bname, arr in self.bands.items()
+            }
+            if payload:
+                g.add_data(payload)
+        return out
+
+
+def _read_aproj_2d_grids(aproj_path: Path) -> list[Grid2DData]:
+    """Read TwoDGridBlock + TwoDGridValuesBlock 2D geophysical grids from .aproj."""
+    conn = sqlite3.connect(f"file:{aproj_path}?mode=ro", uri=True)
+    try:
+        objs = {oid: lf_probe._load_zodb_record(blob) for oid, blob in conn.execute("SELECT oid, data FROM data")}
+    finally:
+        conn.close()
+
+    proj_st = objs[1][1]
+    blocks_map = objs[proj_st["_blocks"][1]][1]["data"]
+    data_dir = aproj_path.with_name(aproj_path.name + "_data")
+
+    def _result_paths(b_st: dict) -> dict[str, Path]:
+        out: dict[str, Path] = {}
+        for v in b_st.values():
+            if isinstance(v, tuple) and len(v) >= 3 and v[0] == "OID" and "ResultStore" in repr(v[2]):
+                rs_st = objs[v[1]][1]
+                for rk_name, rk_obj in (rs_st.get("_ResultStore__result_keys") or {}).items():
+                    if isinstance(rk_obj, lf_probe._InertObj) and "ResultKey" in rk_obj._name:
+                        kv = rk_obj.state.get("key") if isinstance(rk_obj.state, dict) else (
+                            rk_obj.args[0] if rk_obj.args and isinstance(rk_obj.args[0], int) else None
+                        )
+                        if isinstance(kv, int):
+                            fpath = data_dir / lf_probe.result_key_to_relpath(kv)
+                            if fpath.exists():
+                                out[rk_name] = fpath
+                break
+        return out
+
+    grids_by_oid: dict[int, dict[str, Any]] = {}
+    val_blocks: list[tuple[dict, int]] = []
+
+    for bid, ref in sorted(blocks_map.items()):
+        if not (isinstance(ref, tuple) and ref[0] == "OID"):
+            continue
+        oid = ref[1]
+        b_cls, b_st = objs[oid]
+        if not isinstance(b_st, dict) or b_st.get("_deleted"):
+            continue
+        cls_name = b_cls.__name__.split(".")[-1] if isinstance(b_cls, type) else str(b_cls)
+        if cls_name == "TwoDGridBlock":
+            nc = b_st.get("number_of_cells")
+            if not (isinstance(nc, (tuple, list)) and len(nc) == 2):
+                continue
+            nx, ny = int(nc[0]), int(nc[1])
+            reg = b_st.get("registration") or b_st.get("geo_reference")
+            origin = (0.0, 0.0, float(b_st.get("fixed_elevation") or 0.0))
+            spacing = (1.0, 1.0)
+            rot_deg = 0.0
+            if isinstance(reg, lf_probe._InertObj) and isinstance(reg.state, dict):
+                pts = {}
+                for mk in ("marker1", "marker2", "marker3"):
+                    m_obj = reg.state.get(mk)
+                    if isinstance(m_obj, lf_probe._InertObj) and isinstance(m_obj.state, dict):
+                        wd = lf_probe._extract_array_from_lfdata_node(m_obj.state.get("_world"))
+                        if wd is not None and len(wd) >= 2:
+                            pts[mk] = np.asarray(wd, dtype=np.float64)
+                if {"marker1", "marker2", "marker3"}.issubset(pts.keys()):
+                    p1, p2, p3 = pts["marker1"], pts["marker2"], pts["marker3"]
+                    du = (p2 - p1) / max(nx, 1)
+                    dv = (p3 - p1) / max(ny, 1)
+                    dx = float(np.hypot(du[0], du[1]))
+                    dy = float(np.hypot(dv[0], dv[1]))
+                    spacing = (dx, dy)
+                    # marker3 is South-West (bottom-left) corner for top-down North-up rasters
+                    z0 = float(p3[2]) if len(p3) >= 3 else float(b_st.get("fixed_elevation") or 0.0)
+                    origin = (float(p3[0]), float(p3[1]), z0)
+                    rot_deg = float(np.degrees(np.arctan2(du[1], du[0])))
+            grids_by_oid[oid] = {
+                "name": b_st.get("label") or f"Grid2D_{bid}",
+                "shape": (nx, ny),
+                "origin": origin,
+                "spacing": spacing,
+                "rotation_deg": rot_deg,
+                "bands": {},
+            }
+        elif cls_name == "TwoDGridValuesBlock":
+            gref = b_st.get("grid")
+            if isinstance(gref, tuple) and len(gref) >= 2 and gref[0] == "OID":
+                val_blocks.append((b_st, gref[1]))
+
+    for b_st, parent_oid in val_blocks:
+        g = grids_by_oid.get(parent_oid)
+        if g is None:
+            continue
+        rpaths = _result_paths(b_st)
+        if "values" not in rpaths:
+            continue
+        try:
+            _, _, vals = lf_probe._load_lfdata_file(rpaths["values"])
+            vals = np.asarray(lf_probe._extract_array_from_lfdata_node(vals), dtype=np.float64)
+        except Exception:
+            continue
+        nx, ny = g["shape"]
+        n_cells = nx * ny
+        bname = b_st.get("label") or b_st.get("band_name") or "Band"
+        if "filter_mask" in rpaths:
+            try:
+                _, _, fm = lf_probe._load_lfdata_file(rpaths["filter_mask"])
+                fm = np.asarray(lf_probe._extract_array_from_lfdata_node(fm), dtype=bool)
+            except Exception:
+                fm = None
+            if fm is not None and len(fm) == n_cells and int(fm.sum()) == len(vals):
+                full = np.full(n_cells, np.nan, dtype=np.float64)
+                full[fm] = vals
+                g["bands"][bname] = full.reshape((ny, nx))
+                continue
+        if len(vals) == n_cells:
+            g["bands"][bname] = vals.reshape((ny, nx))
+
+    return [
+        Grid2DData(
+            name=g["name"],
+            shape=g["shape"],
+            origin=g["origin"],
+            spacing=g["spacing"],
+            rotation_deg=g["rotation_deg"],
+            bands=g["bands"],
+        )
+        for g in grids_by_oid.values()
+        if g["bands"]
+    ]
+
+
 def _parse_msh_arrays(msh_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Parse vertices (N, 3) and triangles (M, 3) from a standard Leapfrog .msh file."""
     raw = msh_path.read_bytes()
@@ -790,7 +982,7 @@ def lfview_to_pyvista(lfview_path: str | Path):
 
 
 def aproj_to_pyvista(aproj_path: str | Path):
-    """Load Mesh3 surfaces and 3D voxel grids from a Leapfrog .aproj + .aproj_data/ into a pyvista.MultiBlock."""
+    """Load Mesh3 surfaces, 3D voxel grids, and 2D geophysical grids from a Leapfrog .aproj into a pyvista.MultiBlock."""
     pv = _require_pyvista()
     p = Path(aproj_path)
     mb = pv.MultiBlock()
@@ -810,6 +1002,8 @@ def aproj_to_pyvista(aproj_path: str | Path):
             mb[f"VoxelGrid: {g['name']}"] = grid
         else:
             mb[f"VoxelGrid: {g['name']}"] = _make_pv_points(pv, g["centroids"], g["cell_data"])
+    for g2 in _read_aproj_2d_grids(p):
+        mb[f"Grid2D: {g2.name}"] = g2.to_pyvista()
     return mb
 
 
@@ -878,8 +1072,8 @@ def _require_geoh5py():
     try:
         from geoh5py import Workspace
         from geoh5py.groups import ContainerGroup, DrillholeGroup
-        from geoh5py.objects import BlockModel, Curve, Drillhole, Points, Surface
-        return Workspace, ContainerGroup, DrillholeGroup, Surface, Curve, Points, Drillhole, BlockModel
+        from geoh5py.objects import BlockModel, Curve, Drillhole, Grid2D, Points, Surface
+        return Workspace, ContainerGroup, DrillholeGroup, Surface, Curve, Points, Drillhole, BlockModel, Grid2D
     except ImportError as exc:
         raise ImportError(
             "geoh5py is required for GeoH5 (.geoh5) export. Install with: pip install geoh5py"
@@ -904,7 +1098,7 @@ def _attach_geoh5_vertex_data(entity: Any, point_data: dict[str, np.ndarray]) ->
 
 def lfview_to_geoh5(lfview_path: str | Path, out_geoh5: str | Path) -> Path:
     """Convert a Leapfrog Viewer (.lfview) scene into a Geoscience ANALYST .geoh5 workspace."""
-    Workspace, ContainerGroup, _, Surface, Curve, Points, _, _ = _require_geoh5py()
+    Workspace, ContainerGroup, _, Surface, Curve, Points, _, _, _ = _require_geoh5py()
     p = Path(lfview_path)
     out = Path(out_geoh5)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -958,7 +1152,7 @@ def aproj_to_geoh5(
     while GeoH5 / Geoscience ANALYST uses negative-down (-90 = vertical down). Keep
     invert_dip=True (default) to match Geoscience ANALYST's convention.
     """
-    Workspace, ContainerGroup, DrillholeGroup, Surface, _, Points, Drillhole, BlockModel = _require_geoh5py()
+    Workspace, ContainerGroup, DrillholeGroup, Surface, _, Points, Drillhole, BlockModel, Grid2D = _require_geoh5py()
     p = Path(aproj_path)
     out = Path(out_geoh5)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -969,6 +1163,7 @@ def aproj_to_geoh5(
     n_surf = 0
     n_holes = 0
     n_grids = 0
+    n_grids_2d = 0
 
     with Workspace.create(out) as ws:
         grp_surf = ContainerGroup.create(ws, name=f"{proj_label}_Surfaces")
@@ -1042,16 +1237,42 @@ def aproj_to_geoh5(
                     _attach_geoh5_vertex_data(pts, g["cell_data"])
                 n_grids += 1
 
+        grids_2d = _read_aproj_2d_grids(p)
+        if grids_2d:
+            grp_2d = ContainerGroup.create(ws, name=f"{proj_label}_Grids2D")
+            for g2 in grids_2d:
+                nx, ny = g2.shape
+                dx, dy = g2.spacing
+                ent = Grid2D.create(
+                    ws,
+                    name=g2.name,
+                    parent=grp_2d,
+                    origin=list(g2.origin),
+                    u_count=nx,
+                    v_count=ny,
+                    u_cell_size=dx,
+                    v_cell_size=dy,
+                    rotation=g2.rotation_deg,
+                    dip=0.0,
+                )
+                payload = {
+                    bname: {"association": "CELL", "values": arr[::-1, :].ravel(order="C").astype(np.float32)}
+                    for bname, arr in g2.bands.items()
+                }
+                if payload:
+                    ent.add_data(payload)
+                n_grids_2d += 1
+
     print(
         f"=== GEOH5 EXPORT (.aproj): {p.name} ({proj_label}) -> {out} ===\n"
-        f"  Surfaces={n_surf}, Drillholes={n_holes}, VoxelGrids={n_grids}"
+        f"  Surfaces={n_surf}, Drillholes={n_holes}, VoxelGrids={n_grids}, Grids2D={n_grids_2d}"
     )
     return out
 
 
 def msh_to_geoh5(msh_path: str | Path, out_geoh5: str | Path) -> Path:
     """Convert a Leapfrog binary .msh file into a GeoH5 (.geoh5) Surface."""
-    Workspace, _, _, Surface, _, _, _, _ = _require_geoh5py()
+    Workspace, _, _, Surface, _, _, _, _, _ = _require_geoh5py()
     p = Path(msh_path)
     out = Path(out_geoh5)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1070,14 +1291,40 @@ def msh_to_geoh5(msh_path: str | Path, out_geoh5: str | Path) -> Path:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Convert Leapfrog files (.lfview, .aproj, .msh) to VTK (.vtp/.vtm) or GeoH5 (.geoh5)")
+    p = argparse.ArgumentParser(description="Convert Leapfrog files (.lfview, .aproj, .msh) to VTK (.vtp/.vtm/.vtu) or GeoH5 (.geoh5)")
     p.add_argument("input", type=Path, help="Input .lfview, .aproj, or .msh file")
     p.add_argument("--to", choices=["vtk", "geoh5"], required=True, help="Target open-source format")
-    p.add_argument("--out", type=Path, required=True, help="Output directory (for vtk) or file path (for geoh5 / .msh vtk)")
+    p.add_argument("--out", type=Path, required=True, help="Output directory (for vtk) or file path (for geoh5 / .msh / --block-model)")
     p.add_argument("--no-invert-dip", action="store_true", help="Keep raw Leapfrog survey dip signs when exporting GeoH5 drillholes")
+    p.add_argument("--block-model", action="store_true", help="Export native SubBlockedModelBlock from .aproj (to .vtu/.vtp or .geoh5)")
+    p.add_argument("--voxels", action="store_true", help="With --block-model --to vtk, write exact 3D rotated VTK_HEXAHEDRON cells (.vtu)")
+    p.add_argument("--columns", type=str, default=None, help="Comma-separated block model column names to include (default: all)")
+    p.add_argument("--filter-column", type=str, default=None, help="Boolean block model column name used to filter exported blocks")
     args = p.parse_args()
 
     ext = args.input.suffix.lower()
+    if args.block_model:
+        if ext != ".aproj":
+            raise ValueError("--block-model requires a .aproj input file")
+        bms = _read_aproj_subblocked_models(args.input)
+        if not bms:
+            raise ValueError(f"No SubBlockedModelBlock found in {args.input.name}")
+        bm = bms[0]
+        col_list = [c.strip() for c in args.columns.split(",") if c.strip()] if args.columns else None
+        mask = None
+        if args.filter_column:
+            fvals, fvalid = bm.read_column(args.filter_column)
+            mask = np.asarray(fvals, dtype=bool) & fvalid
+        if args.to == "geoh5":
+            bm.to_geoh5(args.out, columns=col_list, active_only=(mask is None), mask=mask)
+            print(f"=== BLOCK MODEL GEOH5 EXPORT: {bm.name!r} -> {args.out} ===")
+        else:
+            mesh = bm.to_pyvista(columns=col_list, active_only=(mask is None), mask=mask, as_voxels=args.voxels)
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            mesh.save(str(args.out))
+            print(f"=== BLOCK MODEL VTK EXPORT: {bm.name!r} ({mesh.n_cells:,} cells) -> {args.out} ===")
+        return
+
     if args.to == "vtk":
         if ext == ".lfview":
             lfview_to_vtk(args.input, args.out)

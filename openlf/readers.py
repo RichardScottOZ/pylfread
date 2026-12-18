@@ -110,6 +110,9 @@ class AProj:
     def voxel_grids(self) -> list[dict[str, Any]]:
         return lf_convert._read_aproj_voxel_grids(self.path)
 
+    def grids_2d(self) -> list[lf_convert.Grid2DData]:
+        return lf_convert._read_aproj_2d_grids(self.path)
+
     def block_models(self) -> list[lf_convert.SubBlockedModelData]:
         return lf_convert._read_aproj_subblocked_models(self.path)
 

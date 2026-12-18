@@ -176,20 +176,29 @@ def test_optional_sandstone_pickle_plus_arrays_and_voxel_grid(tmp_path: Path):
     assert {"VPmg_density", "VPmg_susceptibility"}.issubset(g["cell_data"].keys())
     assert int(np.isfinite(g["cell_data"]["VPmg_density"]).sum()) == 187616
 
+    grids_2d = proj.grids_2d()
+    assert len(grids_2d) == 3
+    by_name = {g2.name: g2 for g2 in grids_2d}
+    assert by_name["sandstone_grav_MGA50"].shape == (131, 222)
+    assert by_name["sandstone_tmi_MGA50"].shape == (660, 1106)
+    assert len(by_name["sandstone_KTU"].band_names) == 3
+
     pv = pytest.importorskip("pyvista")
     mb = proj.to_pyvista()
-    assert len(mb) == 70  # 69 surfaces + 1 ImageData voxel grid
+    assert len(mb) == 73  # 69 surfaces + 1 ImageData voxel grid + 3 2D geophysical grids
     vg = mb["VoxelGrid: 3D_geology"]
     assert isinstance(vg, pv.ImageData)
     assert vg.n_cells == 237952
 
     geoh5py = pytest.importorskip("geoh5py")
-    from geoh5py.objects import BlockModel
+    from geoh5py.objects import BlockModel, Grid2D
     g5 = proj.to_geoh5(tmp_path / "sandstone_3d.geoh5")
     with geoh5py.Workspace(g5) as ws:
         bms = [o for o in ws.objects if isinstance(o, BlockModel)]
+        g2s = [o for o in ws.objects if isinstance(o, Grid2D)]
         assert len(bms) == 1
         assert bms[0].shape == (52, 88, 52)
+        assert len(g2s) == 3
 
 
 def test_optional_fryer_guyot_subblocked_model(tmp_path: Path):

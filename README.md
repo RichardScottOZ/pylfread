@@ -1,6 +1,9 @@
-# Leapfrog Legacy Binary Format Reverse-Engineering Toolkit
+# `pylfread` (`openlf`) — Clean-Room Leapfrog Binary Format Reader & Converter
 
-A clean-room Python reader, triage toolkit, and open-format converter (**PyVista**, **VTK**, **GeoH5**) for ARANZ Geo / Seequent Leapfrog binary formats (`.lfview`, `.aproj`, `.lfdata`, `.lfdb`, `.msh`, `.lfsc`, and legacy `.ara` / `.lfm` / `.pl3`).
+[![CI](https://github.com/RichardScottOZ/pylfread/actions/workflows/ci.yml/badge.svg)](https://github.com/RichardScottOZ/pylfread/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A clean-room Python reader, triage toolkit, and open-format converter (**PyVista**, **VTK**, **GeoH5**) for ARANZ Geo / Seequent Leapfrog binary formats (`.lfview`, `.aproj`, `.lfdata`, `.lfdb`, `.msh`, `.lfsc`, 3D geophysical voxel grids, 2D geophysical grids, and native rotated variable-Z sub-blocked mining models).
 
 > [!IMPORTANT]
 > **Clean-Room & Non-Affiliation Notice:** This project has **no affiliation with, and is not endorsed, sponsored, or certified by, ARANZ Geo, Seequent, Bentley Systems, or any of their successors.** All specifications and parsers were derived solely by clean-room byte-level analysis of publicly downloadable datasets and paired open exports (CSV, GOCAD `.ts`, OMF) — no Leapfrog/Seequent software was installed, imported, executed, or disassembled. Reading proprietary formats only; writing proprietary Leapfrog formats is out of scope. See [docs/provenance.md](docs/provenance.md) for the full dataset & validation trail.
@@ -145,9 +148,11 @@ python lf_probe.py aproj-info "path/to/project.aproj"
 python lf_probe.py aproj-export "path/to/project.aproj" --out exported/aproj --format vtp
 python lf_probe.py aproj-export "path/to/project.aproj" --out exported/project.geoh5 --format geoh5
 
-# Or call lf_convert.py directly (also supports .msh -> .vtp / .geoh5)
+# Or call lf_convert.py / lf-convert directly (supports .msh, 2D/3D grids, and --block-model)
 python lf_convert.py "path/to/model.lfview" --to geoh5 --out exported/model.geoh5
 python lf_convert.py "path/to/project.aproj" --to vtk --out exported/vtk
+python lf_convert.py "path/to/project.aproj" --to vtk --out exported/bm.vtu --block-model --voxels --columns "Co (%),Value (USD/block)" --filter-column "filter (...)"
+python lf_convert.py "path/to/project.aproj" --to geoh5 --out exported/bm.geoh5 --block-model --columns "Co (%),Value (USD/block)"
 
 # Safely inspect an individual .lfdata blob (Mesh3, FastRBF Solution3, Parquet arrays)
 python lf_probe.py lfdata-info "path/to/result.lfdata"
