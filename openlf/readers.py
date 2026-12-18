@@ -74,7 +74,7 @@ class LFView:
         return lf_convert.lfview_to_geoh5(self.path, out_geoh5)
 
     def report_unseen(self) -> dict[str, Any]:
-        from leapfrog_re.unseen import scan_unseen
+        from openlf.unseen import scan_unseen
         return scan_unseen(self.path)
 
 
@@ -117,7 +117,7 @@ class AProj:
         return lf_convert.aproj_to_geoh5(self.path, out_geoh5, invert_dip=invert_dip)
 
     def report_unseen(self) -> dict[str, Any]:
-        from leapfrog_re.unseen import scan_unseen
+        from openlf.unseen import scan_unseen
         return scan_unseen(self.path)
 
 
@@ -167,7 +167,7 @@ class LFData:
         return lf_convert.fastrbf_to_pyvista_grid(self.path, shape=shape, bounds=bounds, scalar_name=scalar_name)
 
     def report_unseen(self) -> dict[str, Any]:
-        from leapfrog_re.unseen import scan_unseen
+        from openlf.unseen import scan_unseen
         return scan_unseen(self.path)
 
 

@@ -1,4 +1,4 @@
-name: leapfrog-re
+name: openlf
 channels:
   - conda-forge
   - defaults

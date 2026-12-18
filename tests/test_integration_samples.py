@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from leapfrog_re import AProj, LFData, LFView, scan_unseen
+from openlf import AProj, LFData, LFView, scan_unseen
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLES = REPO_ROOT / "leapfrog_samples"

@@ -94,18 +94,18 @@ Handled by `fetch_leapfrog_samples.py`:
 
 ### Requirements & Installation
 * Core reader: Python 3.10+ with `numpy` (`pyarrow`, `tables`/`h5py`, `pyvista`, `geoh5py`, `matplotlib`, `requests` optional depending on format/converter).
-* Install as an editable Python package (exposes `leapfrog_re` + `lf-probe`, `lf-convert`, `lf-unseen` commands):
+* Install as an editable Python package (`pylfread`, importable as `openlf`, plus `lf-probe`, `lf-convert`, `lf-unseen` commands):
   ```bash
   # Recommended isolated Conda environment (PyVista + geoh5py + PyTables + PyArrow)
   conda env create -f environment.yml
-  conda activate leapfrog-re
+  conda activate openlf
   pip install -e ".[dev]" --no-deps
   ```
 
 ### Reporting Unseen Formats / Versions (Privacy-Safe)
 Have an older `.ara`, `.lfm`, `.pl3`, `.aproj v1`, or mining block-model project? Run the data-free structural scanner and open an **Unseen Format** issue — it never prints coordinates, assay values, hole IDs, project/shape names, or filenames:
 ```bash
-python -m leapfrog_re.unseen path/to/file.aproj
+python -m openlf.unseen path/to/file.aproj
 # or: lf-unseen path/to/file.lfview
 ```
 
@@ -144,9 +144,9 @@ python lf_probe.py lfdata-info "path/to/result.lfdata"
 python examples/render_dixie_showcase.py
 ```
 
-#### Python API (`leapfrog_re` & `lf_convert` — PyVista, VTK, and `geoh5py`)
+#### Python API (`openlf` / `pylfread` & `lf_convert` — PyVista, VTK, and `geoh5py`)
 ```python
-from leapfrog_re import LFView, AProj, LFData
+from openlf import LFView, AProj, LFData
 
 # High-level read-only readers
 scene = LFView("N Dixie Viewer.lfview")

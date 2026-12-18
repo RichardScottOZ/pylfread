@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thank you for helping expand clean-room format coverage!
-        Please run `python -m leapfrog_re.unseen path/to/file` (or `lf-unseen path/to/file`) and paste the JSON output below.
+        Please run `python -m openlf.unseen path/to/file` (or `lf-unseen path/to/file`) and paste the JSON output below.
         **Privacy guarantee:** `lf-unseen` never outputs coordinates, assay values, project/shape names, hole IDs, or filenames — only headers, versions, codecs, XML tags, and internal class names.
 
   - type: dropdown
@@ -36,7 +36,7 @@ body:
     id: unseen_json
     attributes:
       label: Output of `lf-unseen <file>`
-      description: Paste the full JSON block printed by `python -m leapfrog_re.unseen <file>`.
+      description: Paste the full JSON block printed by `python -m openlf.unseen <file>`.
       render: json
     validations:
       required: true

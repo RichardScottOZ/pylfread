@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-leapfrog_re.unseen — Privacy-safe, data-free structural scanner for reporting
+openlf.unseen — Privacy-safe, data-free structural scanner for reporting
 unseen Leapfrog format versions, codecs, XML tags, and ZODB block classes.
 
 Inspired by jcapriot/pygdb's unseen-feature reporting workflow.

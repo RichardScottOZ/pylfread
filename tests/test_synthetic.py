@@ -12,7 +12,7 @@ import pytest
 
 import lf_convert
 import lf_probe
-from leapfrog_re import LFView, MSH, scan_unseen
+from openlf import LFView, MSH, scan_unseen
 
 
 def _build_synthetic_lfview(

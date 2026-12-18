@@ -1476,7 +1476,7 @@ def main() -> None:
         lfdata_info(args.file)
     elif args.cmd == "unseen":
         import json
-        from leapfrog_re.unseen import scan_unseen
+        from openlf.unseen import scan_unseen
         rep = json.dumps(scan_unseen(args.file), indent=2)
         print(rep if args.json else f"```json\n{rep}\n```")
     elif args.cmd == "carve-zlib":

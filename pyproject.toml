@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "leapfrog-re"
+name = "pylfread"
 version = "0.2.0"
 description = "Clean-room Python reader, triage toolkit, and open-format converter (PyVista, VTK, GeoH5) for Leapfrog binary formats"
 readme = "README.md"
@@ -35,11 +35,11 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 lf-probe = "lf_probe:main"
 lf-convert = "lf_convert:main"
-lf-unseen = "leapfrog_re.unseen:main"
+lf-unseen = "openlf.unseen:main"
 
 [tool.setuptools]
 py-modules = ["lf_probe", "lf_convert", "fetch_leapfrog_samples"]
-packages = ["leapfrog_re"]
+packages = ["openlf"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
