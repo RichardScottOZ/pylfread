@@ -77,7 +77,8 @@ Handled by `fetch_leapfrog_samples.py`:
 ## 4. End-to-End CLI Runbook
 
 ### Requirements
-* Python 3.10+ (`numpy`, `pyarrow`, and `requests` recommended for `.lfview`/`.lfdata` decoding and sample fetching).
+* Python 3.10+ (`numpy`, `pyarrow`, `requests`, and `matplotlib` for core decoding, sample fetching, and showcase plots).
+* Optional for open-format conversion via [`lf_convert.py`](lf_convert.py): `pyvista` (in-memory `PolyData` / `MultiBlock` / `ImageData`) and `geoh5py` (`.geoh5` for Geoscience ANALYST). VTK `.vtp`/`.vtm` export requires no extra VTK install.
 
 ### Step 1: Fetch Public Samples
 ```bash
@@ -91,21 +92,43 @@ python fetch_leapfrog_samples.py --download --max-mb 150
 python fetch_leapfrog_samples.py --include-paired --download --max-mb 150
 ```
 
-### Step 2: Inspect, Export (VTK `.vtp`/`.vtm` or `.obj`), & Reproduce Plots
+### Step 2: Inspect, Export (VTK / GeoH5 / PyVista / OBJ), & Reproduce Plots
 ```bash
-# Inspect and export a .lfview scene to ParaView/PyVista VTK (.vtp + .vtm) or .obj/.ply
+# Inspect and export a .lfview scene to VTK (.vtp + .vtm), GeoH5 (.geoh5), or .obj/.ply
 python lf_probe.py lfview-info "path/to/model.lfview"
 python lf_probe.py lfview-export "path/to/model.lfview" --out exported/lfview --format vtp --images
+python lf_probe.py lfview-export "path/to/model.lfview" --out exported/model.geoh5 --format geoh5
 
-# Safely inspect and export a .aproj project + .aproj_data/ (.lfdata -> .vtp/.obj, _tabledb/*.lfdb -> .csv)
+# Safely inspect and export a .aproj project + .aproj_data/ (.lfdata + _tabledb/*.lfdb)
 python lf_probe.py aproj-info "path/to/project.aproj"
 python lf_probe.py aproj-export "path/to/project.aproj" --out exported/aproj --format vtp
+python lf_probe.py aproj-export "path/to/project.aproj" --out exported/project.geoh5 --format geoh5
+
+# Or call lf_convert.py directly (also supports .msh -> .vtp / .geoh5)
+python lf_convert.py "path/to/model.lfview" --to geoh5 --out exported/model.geoh5
+python lf_convert.py "path/to/project.aproj" --to vtk --out exported/vtk
 
 # Safely inspect an individual .lfdata blob (Mesh3, FastRBF Solution3, Parquet arrays)
 python lf_probe.py lfdata-info "path/to/result.lfdata"
 
 # Reproduce the showcase 3D, FastRBF cross-section, and validation figures
 python examples/render_dixie_showcase.py
+```
+
+#### Python API (`lf_convert.py` — PyVista, VTK, and `geoh5py`)
+```python
+import lf_convert
+
+# Direct in-memory PyVista MultiBlock (no temp files)
+mb = lf_convert.lfview_to_pyvista("N Dixie Viewer.lfview")
+mb.plot()
+
+# Evaluate a FastRBF Solution3 (.lfdata) directly onto a 3D PyVista ImageData grid
+grid = lf_convert.fastrbf_to_pyvista_grid("N Dixie.aproj_data/d/4aqaaaaaaaaa.lfdata", shape=(40, 40, 25))
+grid.contour([20, 40, 60]).plot()
+
+# Native GeoH5 workspace (Surfaces, Curves, Points, and Drillholes with dip conversion)
+lf_convert.aproj_to_geoh5("N Dixie.aproj", "exported/n_dixie.geoh5")
 ```
 
 See [FORMATS.md](FORMATS.md) for the verified byte-level format specifications and validation benchmarks.

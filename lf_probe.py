@@ -1367,19 +1367,19 @@ def main() -> None:
     p_lfvi = sub.add_parser("lfview-info", help="Inspect header, data-table, and scene shapes of a .lfview file")
     p_lfvi.add_argument("file", type=Path)
 
-    p_lfve = sub.add_parser("lfview-export", help="Export meshes, points, and lines from .lfview (.obj/.ply and/or VTK .vtp+.vtm)")
+    p_lfve = sub.add_parser("lfview-export", help="Export meshes, points, and lines from .lfview (.vtp/.vtm, .geoh5, .obj/.ply)")
     p_lfve.add_argument("file", type=Path)
     p_lfve.add_argument("--out", type=Path, default=Path("exported_lfview"))
-    p_lfve.add_argument("--format", choices=["obj", "vtp", "all"], default="vtp", help="Output geometry format (default: vtp)")
+    p_lfve.add_argument("--format", choices=["obj", "vtp", "geoh5", "all"], default="vtp", help="Output geometry format (default: vtp)")
     p_lfve.add_argument("--images", action="store_true", help="Also export embedded PNG icons/textures")
 
     p_api = sub.add_parser("aproj-info", help="Safely inspect .aproj (SQLite/ZODB) blocks and .lfdata links")
     p_api.add_argument("file", type=Path)
 
-    p_ape = sub.add_parser("aproj-export", help="Export Mesh3 .lfdata blocks (.vtp/.obj) and _tabledb/*.lfdb tables (.csv)")
+    p_ape = sub.add_parser("aproj-export", help="Export Mesh3 .lfdata blocks and _tabledb/*.lfdb tables (.vtp/.vtm, .geoh5, .obj)")
     p_ape.add_argument("file", type=Path)
     p_ape.add_argument("--out", type=Path, default=Path("exported_aproj"))
-    p_ape.add_argument("--format", choices=["obj", "vtp", "all"], default="vtp", help="Output geometry format (default: vtp)")
+    p_ape.add_argument("--format", choices=["obj", "vtp", "geoh5", "all"], default="vtp", help="Output geometry format (default: vtp)")
 
     p_lfdi = sub.add_parser("lfdata-info", help="Safely inspect a single .lfdata file")
     p_lfdi.add_argument("file", type=Path)
@@ -1432,11 +1432,21 @@ def main() -> None:
     elif args.cmd == "lfview-info":
         lfview_info(args.file)
     elif args.cmd == "lfview-export":
-        lfview_export(args.file, args.out, include_images=args.images, fmt=args.format)
+        if args.format == "geoh5":
+            import lf_convert
+            out_path = args.out if args.out.suffix.lower() == ".geoh5" else args.out / f"{_sanitize_filename(args.file.stem)}.geoh5"
+            lf_convert.lfview_to_geoh5(args.file, out_path)
+        else:
+            lfview_export(args.file, args.out, include_images=args.images, fmt=args.format)
     elif args.cmd == "aproj-info":
         aproj_info(args.file)
     elif args.cmd == "aproj-export":
-        aproj_export(args.file, args.out, fmt=args.format)
+        if args.format == "geoh5":
+            import lf_convert
+            out_path = args.out if args.out.suffix.lower() == ".geoh5" else args.out / f"{_sanitize_filename(args.file.stem)}.geoh5"
+            lf_convert.aproj_to_geoh5(args.file, out_path)
+        else:
+            aproj_export(args.file, args.out, fmt=args.format)
     elif args.cmd == "lfdata-info":
         lfdata_info(args.file)
     elif args.cmd == "carve-zlib":

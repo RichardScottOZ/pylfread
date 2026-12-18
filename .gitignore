@@ -11,4 +11,5 @@ exported/
 *.ply
 *.vtp
 *.vtm
+*.geoh5
 triage_report.md
