@@ -1,2 +1,80 @@
-# Leapfrog-Reverse-Engineering
-Work on reverse engineering old leapfrog data formats
+# Leapfrog Legacy Binary Format Reverse-Engineering Toolkit
+
+A Python toolkit and methodology for triaging, carving, and reverse-engineering legacy ARANZ Geo / Seequent Leapfrog binary formats (`.ara`, `.lfm`, `.lfview`, `.lfproj`, and `.msh`).
+
+---
+
+## 1. Format Triage & Version Lineage
+
+Before writing custom parsers, separate already-solved formats from undocumented containers:
+
+| Extension | Status | Notes |
+| :--- | :--- | :--- |
+| **`.msh`** | **Solved** | Leapfrog Binary Mesh. Already supported in open-source tools (**GemGIS**, **`leapfrogmshreader`**). Uses an ASCII/UTF-8 `[index]...[end]` header declaring arrays (`Location`, `Tri`), followed by raw binary arrays (typically starting at `end_of_[end] + 0x14`). |
+| **`.ara`** | **Target** | Legacy ARANZ Geo mesh/data format. |
+| **`.lfm`** | **Target** | Leapfrog Model File. |
+| **`.lfview`** / **`.lfvi`** | **Target** | Leapfrog Viewer standalone export. Common in public geological survey releases. |
+| **`.lfproj`** (+ `_data/`) | **Target** | Full Leapfrog project container and companion data directory. |
+
+### Release Eras
+Leapfrog has roughly **25+ major releases** across four eras, though underlying binary layouts changed far less frequently than version numbers:
+
+1. **Legacy ARANZ Geo (pre-2013):** Leapfrog Mining 1.x–2.x, Hydro, Geothermal (`.ara`, `.pl3`, early `.msh` and project formats).
+2. **Semantic Era (2013–2020):** Leapfrog Geo 1.0–6.0, Works 1.x–4.0, Geothermal 2.x–4.0 (major internal shifts around Geo 3.0–4.x: multicore engine, Central integration, EDGE).
+3. **Calendar Era (2021–2026):** 2021.1 through 2026.2 (Geo, Works, Energy — ~1–3 releases/year).
+4. **Viewer / Exchange:** `.lfview`, `.lfm`, `.msh`, `.ara`.
+
+### Stack Context
+Leapfrog historically combines a **C++ geometry engine** with a **Python application layer**. Container triage therefore specifically probes for:
+* Standard containers: ZIP (`50 4B 03 04`), SQLite 3 (`53 51 4C 69 74 65`), HDF5 (`89 48 44 46`), raw `zlib` streams (`78 01`, `78 5E`, `78 9C`, `78 DA`).
+* Serialization signatures: `[index]` headers, `boost::serialization`, Python `pickle`, `protobuf`, `msgpack`, XML/JSON manifests, and SQLite DDL.
+
+---
+
+## 2. Public Test Datasets
+
+Paired exports (a Leapfrog binary alongside `.csv`, `.dxf`, `.omf`, GOCAD, or Geoscience Analyst files of the same geology) are the fastest way to locate vertex arrays via coordinate hunting.
+
+### Automated (CKAN APIs)
+Handled by `fetch_leapfrog_samples.py`:
+* **US Data.gov / DOE GDR:** Queries for `Leapfrog`, `lfview`, and `Leapfrog msh` (includes datasets such as *DEEPEN Newberry Volcano* and *EGS Collab*, which pair `.lfview`, `.msh`, `.omf`, and `.dxf` files).
+* **WA Open Data:** Queries for `3D geology` and `Leapfrog`.
+
+### Manual Portals (Browser Download)
+* **WA DMPE / GSWA DASC (`https://dasc.dmirs.wa.gov.au`):** No public CKAN API. Navigate to *Datasets [GDA1994] → Statewide spatial datasets → 3D geology*.
+  * *Recommended starter:* **Sandstone 3D geology** (72.94 MB) — ships native Leapfrog Geo files alongside GOCAD and Geoscience Analyst equivalents.
+* **OpenEI GDR — Steptoe Valley, NV (`https://gdr.openei.org/submissions/1568`):** Pairs a 133.4 MB `.lfview` bundle and a 1.13 GB full Leapfrog package with standalone CSVs of exact fault vertices and stratigraphic contact XYZ coordinates.
+
+---
+
+## 3. Reverse-Engineering Heuristics & Gotchas
+
+* **Entropy Profiling (1–4 KB blocks):**
+  * **~7.5–8.0 bits/byte (flat high):** Compressed (`zlib`/LZ4/zstd) or encrypted payload. Carve/decompress before hunting coordinates.
+  * **~3.5–7.5 bits/byte (mid):** Raw IEEE-754 float arrays or integer index buffers.
+  * **< 3.5 bits/byte (low):** ASCII headers, sparse tables, or zero-padded structs.
+* **Local-Origin / Centroid Shifts:** Mining software frequently stores a `float64` bounding-box origin or centroid in the header and encodes vertices as `float32` offsets to avoid precision loss on 6- and 7-digit UTM coordinates. If `hunt` / `hunt-dir` misses raw coordinates, hunt for coordinate **deltas** (`x2 - x1`) between two known vertices.
+* **`.msh` Payload Offset Caveat:** Classic `.msh` files place a 20-byte (`0x14`) binary sentinel after `[end]` before the raw arrays begin. If parsed vertices look nonsensical, toggle or inspect the bytes immediately following `[end]`.
+* **Minimal Witness Files:** If you have access to an old Leapfrog executable, export minimal test cases (a single triangle, two triangles, a 2-sample drillhole) and run `lf_probe.py diff` to isolate header lengths, record counts, and strides.
+* **Geometric Invariants:**
+  * Every triangle index must fall in `[0, num_vertices - 1]` with `a != b != c`.
+  * Parsed vertex bounding boxes must match expected project extents.
+  * Drillhole/block-model row counts should match collar/assay/survey totals.
+
+---
+
+## 4. End-to-End CLI Runbook
+
+### Requirements
+* Python 3.10+ (standard library only; `numpy` optional for faster `hunt-dir` scanning).
+
+### Step 1: Fetch Public Samples
+```bash
+# Dry run: list candidate Leapfrog files and check remote sizes
+python fetch_leapfrog_samples.py
+
+# Download files under 150 MB
+python fetch_leapfrog_samples.py --download --max-mb 150
+
+# Include paired .omf / .dxf / .csv exports for coordinate hunting
+python fetch_leapfrog_samples.py --include-paired --download --max-mb 150
