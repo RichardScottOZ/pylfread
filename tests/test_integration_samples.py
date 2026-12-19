@@ -217,6 +217,18 @@ def test_optional_sandstone_pickle_plus_arrays_and_voxel_grid(tmp_path: Path):
     with xr.open_dataset(nc_vox) as ds_r:
         assert ds_r["VPmg_susceptibility"].shape == (52, 88, 52)
 
+    # Optional cross-validation against paired GSWA GOCAD 3D_geology.vo (sub_sample_rate=2)
+    vo_bin = UNPACKED / "sandstone_gocad/3D_Sandstone_GOCAD/3D_geology_VPmg_density@@"
+    if not vo_bin.exists():
+        matches = list((UNPACKED / "sandstone_gocad").rglob("3D_geology_VPmg_density@@")) if (UNPACKED / "sandstone_gocad").exists() else []
+        vo_bin = matches[0] if matches else vo_bin
+    if vo_bin.exists():
+        raw_vo = np.fromfile(vo_bin, dtype=">f4").reshape((103, 175, 103), order="F")[::2, ::2, ::2]
+        raw_vo = np.where(np.isclose(raw_vo, -99999.0, atol=1e-2), np.nan, raw_vo.astype(np.float64))
+        lf_cube = g["cell_data"]["VPmg_density"].reshape((52, 88, 52), order="F")
+        assert np.array_equal(np.isfinite(raw_vo), np.isfinite(lf_cube))
+        assert np.nanmax(np.abs(raw_vo - lf_cube)) == 0.0
+
 
 def test_optional_fryer_guyot_subblocked_model(tmp_path: Path):
     ap = UNPACKED / "fryer_guyot/project/Fryer_Guyot_30/Fryer_Guyot_30.aproj"
