@@ -172,7 +172,15 @@ scene.to_vtk("exported/vtk")             # Zero-dep VTK .vtp + .vtm
 scene.to_geoh5("exported/model.geoh5")   # Native Geoscience ANALYST .geoh5
 
 proj = AProj("N Dixie.aproj")
-proj.to_geoh5("exported/project.geoh5")  # Surfaces + Drillholes (dip converted) + 3D Voxel Grids
+proj.to_geoh5("exported/project.geoh5")        # Surfaces + Drillholes + 2D/3D Grids
+dh = proj.drillholes_to_pyvista()              # Minimum-curvature 3D drillholes + assays
+legs = proj.legends()                          # Exact Leapfrog unit names & RGB colors
+
+# 2D & 3D regular geophysical grids -> xarray / NetCDF / Zarr / GeoTIFF
+for ds in proj.voxel_grids_to_xarray():
+    ds.to_netcdf("exported/vpmg_3d.nc")
+for g2 in proj.grids_2d():
+    g2.to_netcdf(f"exported/{g2.name}.nc")     # or g2.to_zarr(...) / g2.to_geotiff(...)
 
 # Native rotated variable-Z sub-blocked mining block model
 bm = AProj("Fryer_Guyot_30.aproj").block_models()[0]

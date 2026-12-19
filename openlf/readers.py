@@ -107,8 +107,20 @@ class AProj:
     def drillholes(self) -> list[dict[str, Any]]:
         return lf_convert._read_aproj_drillholes(self.path)
 
+    def drillholes_to_pyvista(self, use_z_on_terrain: bool = False):
+        return lf_convert.drillholes_to_pyvista(self.path, use_z_on_terrain=use_z_on_terrain)
+
+    def drillholes_to_vtk(self, out_vtp: str | Path, use_z_on_terrain: bool = False) -> Path:
+        return lf_convert.drillholes_to_vtk(self.path, out_vtp, use_z_on_terrain=use_z_on_terrain)
+
+    def legends(self) -> dict[str, dict[int, dict[str, Any]]]:
+        return lf_convert._read_aproj_legends(self.path)
+
     def voxel_grids(self) -> list[dict[str, Any]]:
         return lf_convert._read_aproj_voxel_grids(self.path)
+
+    def voxel_grids_to_xarray(self):
+        return [lf_convert.voxel_grid_to_xarray(g) for g in self.voxel_grids() if g.get("regular") is not None]
 
     def grids_2d(self) -> list[lf_convert.Grid2DData]:
         return lf_convert._read_aproj_2d_grids(self.path)
@@ -174,6 +186,14 @@ class LFData:
         scalar_name: str = "FastRBF",
     ):
         return lf_convert.fastrbf_to_pyvista_grid(self.path, shape=shape, bounds=bounds, scalar_name=scalar_name)
+
+    def to_xarray_grid(
+        self,
+        shape: tuple[int, int, int] = (30, 30, 20),
+        bounds: tuple[float, float, float, float, float, float] | None = None,
+        scalar_name: str = "FastRBF",
+    ):
+        return lf_convert.fastrbf_to_xarray(self.path, shape=shape, bounds=bounds, scalar_name=scalar_name)
 
     def report_unseen(self) -> dict[str, Any]:
         from openlf.unseen import scan_unseen

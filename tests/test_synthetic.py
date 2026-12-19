@@ -401,3 +401,43 @@ def test_synthetic_2d_grid_roundtrip(tmp_path: Path):
         ent = ws.objects[0]
         assert ent.shape == (3, 2)
         assert np.allclose(ent.children[0].values, [1.0, 2.0, 3.0, 10.0, 20.0, 30.0])
+
+    # xarray -> NetCDF (.nc) and Zarr (.zarr) round-trip
+    xr = pytest.importorskip("xarray")
+    ds = g2.to_xarray()
+    assert ds["TMI"].shape == (2, 3)
+    assert np.allclose(ds["TMI"].values, [[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]])
+    nc_path = g2.to_netcdf(tmp_path / "tmi.nc")
+    with xr.open_dataset(nc_path) as ds_nc:
+        assert np.allclose(ds_nc["TMI"].values, ds["TMI"].values)
+    pytest.importorskip("zarr")
+    zarr_path = g2.to_zarr(tmp_path / "tmi.zarr")
+    with xr.open_zarr(zarr_path) as ds_z:
+        assert np.allclose(ds_z["TMI"].values, ds["TMI"].values)
+
+
+def test_synthetic_minimum_curvature_desurvey_and_scalar_decode():
+    # 1. Vertical hole (+90 deg positive-down)
+    pts_v = lf_convert.desurvey_minimum_curvature(
+        [100.0, 200.0, 50.0], [(0.0, 0.0, 90.0), (100.0, 0.0, 90.0)], [0.0, 25.0, 100.0]
+    )
+    assert np.allclose(pts_v, [[100.0, 200.0, 50.0], [100.0, 200.0, 25.0], [100.0, 200.0, -50.0]])
+
+    # 2. Inclined straight hole (dip=60 deg down toward East az=90 deg)
+    pts_i = lf_convert.desurvey_minimum_curvature(
+        [0.0, 0.0, 0.0], [(0.0, 90.0, 60.0), (100.0, 90.0, 60.0)], [0.0, 100.0]
+    )
+    assert np.allclose(pts_i[1], [50.0, 0.0, -50.0 * np.sqrt(3.0)], atol=1e-9)
+
+    # 3. Curved quarter-circle build from vertical (dip=90) to horizontal North (dip=0, az=0) over arc length pi*R/2
+    R = 100.0
+    arc = 0.5 * np.pi * R
+    pts_c = lf_convert.desurvey_minimum_curvature(
+        [0.0, 0.0, 0.0], [(0.0, 0.0, 90.0), (arc, 0.0, 0.0)], [0.0, arc / 2.0, arc]
+    )
+    assert np.allclose(pts_c[-1], [0.0, R, -R], atol=1e-6)
+
+    # 4. Safe inert numpy.core.multiarray.scalar decoding (used by Legend RGB)
+    s_pkl = pickle.dumps(np.float64(0.3), protocol=4)
+    s_inert = lf_probe._InertUnpickler(io.BytesIO(s_pkl)).load()
+    assert lf_probe._extract_scalar_from_lfdata_node(s_inert) == pytest.approx(0.3)

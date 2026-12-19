@@ -818,6 +818,25 @@ def _extract_array_from_lfdata_node(node):
     return None
 
 
+def _extract_scalar_from_lfdata_node(node):
+    """Safely decode a numpy.core.multiarray.scalar inert node or plain Python scalar."""
+    import numpy as np
+
+    if isinstance(node, (int, float, bool)):
+        return node
+    if isinstance(node, _InertObj) and node._name == "scalar" and len(node.args) >= 2:
+        dtype_node, raw_bytes = node.args[0], node.args[1]
+        if isinstance(raw_bytes, (bytes, bytearray)) and isinstance(dtype_node, _InertObj) and dtype_node.args:
+            dt_code = dtype_node.args[0]
+            if isinstance(dt_code, str) and not dt_code.startswith("V"):
+                endian = "<"
+                if isinstance(dtype_node.state, tuple) and len(dtype_node.state) > 1 and dtype_node.state[1] in ("<", ">", "|"):
+                    endian = dtype_node.state[1]
+                dt = np.dtype(endian + dt_code if endian != "|" else dt_code)
+                return np.frombuffer(bytes(raw_bytes), dtype=dt, count=1)[0].item()
+    return None
+
+
 class LFViewArchive:
     """Clean-room reader for Leapfrog Viewer (.lfview) files (verified on LFView-21.0)."""
 

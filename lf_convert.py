@@ -161,16 +161,23 @@ def _read_aproj_drillholes(aproj_path: Path) -> list[dict]:
                 continue
 
             has_maxdepth = "maxdepth" in t1_cols
-            q_cols = "holeid, x, y, z, maxdepth" if has_maxdepth else "holeid, x, y, z, NULL"
+            has_z_terr = "_z_on_terrain" in t1_cols
+            q_cols = (
+                f"holeid, x, y, z, "
+                f"{'maxdepth' if has_maxdepth else 'NULL'}, "
+                f"{'_z_on_terrain' if has_z_terr else 'NULL'}"
+            )
             collars = {}
-            for holeid, x, y, z, maxd in conn.execute(f"SELECT {q_cols} FROM _t1 ORDER BY id"):
+            for holeid, x, y, z, maxd, z_terr in conn.execute(f"SELECT {q_cols} FROM _t1 ORDER BY id"):
                 if x is None or y is None or z is None:
                     continue
                 collars[str(holeid)] = {
                     "collar": np.array([float(x), float(y), float(z)], dtype=np.float64),
+                    "z_on_terrain": float(z_terr) if z_terr is not None else None,
                     "maxdepth": float(maxd) if maxd is not None else None,
                     "surveys": [],
                     "depth_data": {},
+                    "intervals": [],
                 }
 
             if "_t2" in tables:
@@ -183,7 +190,7 @@ def _read_aproj_drillholes(aproj_path: Path) -> list[dict]:
                         if h in collars and depth is not None and dip is not None and azm is not None:
                             collars[h]["surveys"].append((float(depth), float(azm), float(dip)))
 
-            # Additional depth-point tables (_t3, _t4, ...)
+            # Additional depth-point (_t3+ with depth) and interval (_t3+ with c_from/c_to) tables
             for tbl in sorted(tables - {"_t1", "_t2"}):
                 cols = [d[1] for d in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
                 if "holeid" in cols and "depth" in cols:
@@ -202,11 +209,305 @@ def _read_aproj_drillholes(aproj_path: Path) -> list[dict]:
                                 entry = collars[h]["depth_data"].setdefault(cname, ([], []))
                                 entry[0].append(float(d))
                                 entry[1].append(float(v))
+                elif "holeid" in cols and "c_from" in cols and "c_to" in cols:
+                    val_cols = [c for c in cols if c not in ("id", "holeid", "c_from", "c_to")]
+                    sel = ", ".join(f'"{c}"' for c in ["holeid", "c_from", "c_to"] + val_cols)
+                    for row in conn.execute(f'SELECT {sel} FROM "{tbl}" ORDER BY holeid, c_from'):
+                        h = str(row[0])
+                        f_d, t_d = row[1], row[2]
+                        if h not in collars or f_d is None or t_d is None:
+                            continue
+                        rec = {"from": float(f_d), "to": float(t_d)}
+                        for c_idx, cname in enumerate(val_cols):
+                            rec[cname] = row[3 + c_idx]
+                        collars[h]["intervals"].append(rec)
 
             datasets.append({"db_name": db.stem, "holes": collars})
         finally:
             conn.close()
     return datasets
+
+
+def desurvey_minimum_curvature(
+    collar: np.ndarray,
+    surveys: list[tuple[float, float, float]],
+    query_depths: np.ndarray | list[float],
+    positive_down: bool = True,
+) -> np.ndarray:
+    """Compute 3D (x, y, z) coordinates along a drillhole using the minimum-curvature method.
+
+    Parameters
+    ----------
+    collar : (3,) array-like [x, y, z]
+    surveys : list of (depth, azimuth_deg, dip_deg)
+        When positive_down=True (Leapfrog _tabledb convention), +90 deg is vertical down.
+    query_depths : 1D array of measured depths >= 0 to evaluate.
+    """
+    q = np.asarray(query_depths, dtype=np.float64)
+    c0 = np.asarray(collar, dtype=np.float64)
+    if len(q) == 0:
+        return np.empty((0, 3), dtype=np.float64)
+
+    if not surveys:
+        sv = [(0.0, 0.0, 90.0 if positive_down else -90.0)]
+    else:
+        sv = sorted(surveys, key=lambda r: r[0])
+        if sv[0][0] > 0.0:
+            sv = [(0.0, sv[0][1], sv[0][2])] + sv
+
+    def _unit_vec(azm_deg: float, dip_deg: float) -> np.ndarray:
+        dip_down = dip_deg if positive_down else -dip_deg
+        inc = np.radians(90.0 - dip_down)  # inclination from vertical down (0 = straight down)
+        az = np.radians(azm_deg)
+        return np.array([np.sin(inc) * np.sin(az), np.sin(inc) * np.cos(az), -np.cos(inc)], dtype=np.float64)
+
+    def _step(p1: np.ndarray, u1: np.ndarray, u2: np.ndarray, dm: float) -> np.ndarray:
+        if dm == 0.0:
+            return p1.copy()
+        cos_b = float(np.clip(np.dot(u1, u2), -1.0, 1.0))
+        beta = float(np.arccos(cos_b))
+        rf = (2.0 / beta) * np.tan(beta / 2.0) if beta > 1e-7 else 1.0
+        return p1 + 0.5 * dm * (u1 + u2) * rf
+
+    # Build survey station positions and unit tangent vectors
+    st_depths = np.array([s[0] for s in sv], dtype=np.float64)
+    st_vecs = np.array([_unit_vec(s[1], s[2]) for s in sv], dtype=np.float64)
+    st_pos = np.zeros((len(sv), 3), dtype=np.float64)
+    st_pos[0] = c0
+    for i in range(1, len(sv)):
+        st_pos[i] = _step(st_pos[i - 1], st_vecs[i - 1], st_vecs[i], st_depths[i] - st_depths[i - 1])
+
+    out = np.empty((len(q), 3), dtype=np.float64)
+    for k, md in enumerate(q):
+        if md <= st_depths[0]:
+            out[k] = st_pos[0] + (md - st_depths[0]) * st_vecs[0]
+        elif md >= st_depths[-1]:
+            out[k] = st_pos[-1] + (md - st_depths[-1]) * st_vecs[-1]
+        else:
+            idx = int(np.searchsorted(st_depths, md, side="right")) - 1
+            d0, d1 = st_depths[idx], st_depths[idx + 1]
+            t = (md - d0) / (d1 - d0) if d1 > d0 else 0.0
+            u0, u1 = st_vecs[idx], st_vecs[idx + 1]
+            cos_b = float(np.clip(np.dot(u0, u1), -1.0, 1.0))
+            beta = float(np.arccos(cos_b))
+            if beta > 1e-7:
+                # Spherical linear interpolation (slerp) of tangent vector along circular arc
+                u_t = (np.sin((1.0 - t) * beta) * u0 + np.sin(t * beta) * u1) / np.sin(beta)
+            else:
+                u_t = u0
+            out[k] = _step(st_pos[idx], u0, u_t, md - d0)
+    return out
+
+
+def _build_drillhole_polylines(
+    aproj_path: Path,
+    use_z_on_terrain: bool = False,
+) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Desurvey all drillholes from .aproj_data/_tabledb/*.lfdb into vertices, segments, point_data, cell_data."""
+    dh_sets = _read_aproj_drillholes(aproj_path)
+    all_pts: list[np.ndarray] = []
+    all_segs: list[tuple[int, int]] = []
+    pt_depth: list[float] = []
+    pt_hole_idx: list[int] = []
+    # Track numeric depth-point columns (point_data) and interval columns (cell_data)
+    depth_col_names: set[str] = set()
+    iv_num_names: set[str] = set()
+    for ds in dh_sets:
+        for hinfo in ds["holes"].values():
+            depth_col_names.update(hinfo["depth_data"].keys())
+            for iv in hinfo["intervals"]:
+                for k, v in iv.items():
+                    if k not in ("from", "to") and isinstance(v, (int, float)):
+                        iv_num_names.add(k)
+
+    pt_scalars: dict[str, list[float]] = {c: [] for c in sorted(depth_col_names)}
+    cell_scalars: dict[str, list[float]] = {c: [] for c in sorted(iv_num_names)}
+    cell_hole_idx: list[int] = []
+    cell_mid_depth: list[float] = []
+
+    v_offset = 0
+    hole_counter = 0
+    for ds in dh_sets:
+        for holeid, hinfo in ds["holes"].items():
+            collar = hinfo["collar"].copy()
+            if use_z_on_terrain and hinfo.get("z_on_terrain") is not None:
+                collar[2] = float(hinfo["z_on_terrain"])
+            surveys = hinfo["surveys"]
+            knots: set[float] = {0.0}
+            if hinfo["maxdepth"] is not None:
+                knots.add(float(hinfo["maxdepth"]))
+            for d, _, _ in surveys:
+                knots.add(float(d))
+            for d_list, _ in hinfo["depth_data"].values():
+                for d in d_list:
+                    knots.add(float(d))
+            for iv in hinfo["intervals"]:
+                knots.add(float(iv["from"]))
+                knots.add(float(iv["to"]))
+
+            depths = np.array(sorted(knots), dtype=np.float64)
+            if len(depths) < 2:
+                continue
+            pts = desurvey_minimum_curvature(collar, surveys, depths, positive_down=True)
+            all_pts.append(pts)
+            pt_depth.extend(depths.tolist())
+            pt_hole_idx.extend([hole_counter] * len(depths))
+
+            # Map depth-point values onto knot depths
+            for cname in sorted(depth_col_names):
+                if cname in hinfo["depth_data"]:
+                    d_arr, v_arr = hinfo["depth_data"][cname]
+                    d_map = {float(dd): float(vv) for dd, vv in zip(d_arr, v_arr)}
+                    pt_scalars[cname].extend(d_map.get(float(dd), float("nan")) for dd in depths)
+                else:
+                    pt_scalars[cname].extend([float("nan")] * len(depths))
+
+            # Build line segments between consecutive knots & map interval values onto segments
+            ivs = hinfo["intervals"]
+            for i in range(len(depths) - 1):
+                all_segs.append((v_offset + i, v_offset + i + 1))
+                mid = 0.5 * (depths[i] + depths[i + 1])
+                cell_hole_idx.append(hole_counter)
+                cell_mid_depth.append(float(mid))
+                matched_iv = None
+                for iv in ivs:
+                    if iv["from"] <= mid <= iv["to"]:
+                        matched_iv = iv
+                        break
+                for cname in sorted(iv_num_names):
+                    val = matched_iv.get(cname) if matched_iv is not None else None
+                    cell_scalars[cname].append(float(val) if isinstance(val, (int, float)) else float("nan"))
+
+            v_offset += len(depths)
+            hole_counter += 1
+
+    if not all_pts:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 2), dtype=np.int32), {}, {}
+
+    verts = np.vstack(all_pts)
+    segs = np.array(all_segs, dtype=np.int32)
+    pdata = {"depth": np.array(pt_depth, dtype=np.float64), "hole_index": np.array(pt_hole_idx, dtype=np.int32)}
+    for k, lst in pt_scalars.items():
+        pdata[k] = np.array(lst, dtype=np.float64)
+    cdata = {"mid_depth": np.array(cell_mid_depth, dtype=np.float64), "hole_index": np.array(cell_hole_idx, dtype=np.int32)}
+    for k, lst in cell_scalars.items():
+        cdata[k] = np.array(lst, dtype=np.float64)
+    return verts, segs, pdata, cdata
+
+
+def drillholes_to_pyvista(aproj_path: str | Path, use_z_on_terrain: bool = False):
+    """Desurvey all drillholes in .aproj into a 3D pyvista.PolyData polyline dataset."""
+    pv = _require_pyvista()
+    verts, segs, pdata, cdata = _build_drillhole_polylines(Path(aproj_path), use_z_on_terrain=use_z_on_terrain)
+    mesh = _make_pv_lines(pv, verts, segs)
+    for k, v in pdata.items():
+        if len(v) == len(verts):
+            mesh.point_data[k] = _native_array(v)
+    for k, v in cdata.items():
+        if len(v) == len(segs):
+            mesh.cell_data[k] = _native_array(v)
+    return mesh
+
+
+def drillholes_to_vtk(aproj_path: str | Path, out_vtp: str | Path, use_z_on_terrain: bool = False) -> Path:
+    """Desurvey all drillholes in .aproj and write a VTK XML PolyData (.vtp) file (zero VTK dep)."""
+    verts, segs, pdata, _ = _build_drillhole_polylines(Path(aproj_path), use_z_on_terrain=use_z_on_terrain)
+    out = Path(out_vtp)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lf_probe._write_vtp_polydata(out, verts, lines=segs, point_data=pdata)
+    return out
+
+
+def _read_aproj_legends(aproj_path: Path) -> dict[str, dict[int, dict[str, Any]]]:
+    """Decode all LegendBlock and EditableLegendBlock RGB/category maps from a Leapfrog .aproj."""
+    conn = sqlite3.connect(f"file:{aproj_path}?mode=ro", uri=True)
+    try:
+        objs = {oid: lf_probe._load_zodb_record(blob) for oid, blob in conn.execute("SELECT oid, data FROM data")}
+    finally:
+        conn.close()
+
+    proj_st = objs[1][1]
+    blocks_map = objs[proj_st["_blocks"][1]][1]["data"]
+    data_dir = aproj_path.with_name(aproj_path.name + "_data")
+
+    def _load_rs(b_st: dict) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for v in b_st.values():
+            if isinstance(v, tuple) and len(v) >= 3 and v[0] == "OID" and "ResultStore" in repr(v[2]):
+                rs_st = objs[v[1]][1]
+                for rk_name, rk_obj in (rs_st.get("_ResultStore__result_keys") or {}).items():
+                    if not isinstance(rk_obj, lf_probe._InertObj):
+                        continue
+                    try:
+                        if rk_obj._name == "InlineDataKey" and isinstance(rk_obj.state, dict):
+                            blob = rk_obj.state.get("_InlineDataKey__inline_data")
+                            if isinstance(blob, (bytes, bytearray)):
+                                _, _, out[rk_name] = lf_probe._load_lfdata_bytes(bytes(blob), label=f"inline:{rk_name}")
+                        elif "ResultKey" in rk_obj._name:
+                            kv = rk_obj.state.get("key") if isinstance(rk_obj.state, dict) else (
+                                rk_obj.args[0] if rk_obj.args and isinstance(rk_obj.args[0], int) else None
+                            )
+                            if isinstance(kv, int):
+                                fp = data_dir / lf_probe.result_key_to_relpath(kv)
+                                if fp.exists() and fp.read_bytes()[:8] != b"\x89HDF\r\n\x1a\n":
+                                    _, _, out[rk_name] = lf_probe._load_lfdata_file(fp)
+                    except Exception:
+                        pass
+                break
+        return out
+
+    def _extract_legend_entries(leg_obj) -> dict[int, dict[str, Any]]:
+        entries: dict[int, dict[str, Any]] = {}
+        if not (isinstance(leg_obj, lf_probe._InertObj) and isinstance(leg_obj.state, dict)):
+            return entries
+        by_id = leg_obj.state.get("_Legend__by_id")
+        if not isinstance(by_id, dict):
+            return entries
+        for lid, lith in by_id.items():
+            if not (isinstance(lith, lf_probe._InertObj) and isinstance(lith.state, dict)):
+                continue
+            name = str(lith.state.get("name", lid))
+            raw_col = lith.state.get("_colour")
+            rgb = None
+            if isinstance(raw_col, (tuple, list)) and len(raw_col) >= 3:
+                vals = [lf_probe._extract_scalar_from_lfdata_node(c) for c in raw_col[:3]]
+                if all(isinstance(x, (int, float)) for x in vals):
+                    rgb = tuple(float(x) for x in vals)
+            entries[int(lid)] = {"name": name, "rgb": rgb}
+        return entries
+
+    # Pass 1: collect all raw per-block legends by block UID
+    by_uid: dict[int, dict[int, dict[str, Any]]] = {}
+    meta_by_uid: dict[int, tuple[str, dict[str, Any]]] = {}
+    for bid, ref in sorted(blocks_map.items()):
+        if not (isinstance(ref, tuple) and ref[0] == "OID"):
+            continue
+        b_cls, b_st = objs[ref[1]]
+        if not isinstance(b_st, dict) or b_st.get("_deleted"):
+            continue
+        cls_name = b_cls.__name__.split(".")[-1] if isinstance(b_cls, type) else str(b_cls)
+        if "Legend" not in cls_name:
+            continue
+        rs = _load_rs(b_st)
+        if "legend" in rs:
+            by_uid[bid] = _extract_legend_entries(rs["legend"])
+            meta_by_uid[bid] = (b_st.get("label") or f"{cls_name}_{bid}", rs)
+
+    # Pass 2: resolve EditableLegendBlock id_to_key indirections ({global_id: (source_bid, local_id)})
+    resolved: dict[str, dict[int, dict[str, Any]]] = {}
+    for bid, (label, rs) in meta_by_uid.items():
+        entries = dict(by_uid.get(bid, {}))
+        id_to_key = rs.get("id_to_key")
+        if isinstance(id_to_key, dict):
+            for gid, src_key in id_to_key.items():
+                if isinstance(src_key, tuple) and len(src_key) == 2:
+                    src_bid, src_lid = src_key
+                    if src_bid in by_uid and src_lid in by_uid[src_bid]:
+                        entries[int(gid)] = by_uid[src_bid][src_lid]
+        if entries:
+            key = label if label not in resolved else f"{label} ({bid})"
+            resolved[key] = entries
+    return resolved
 
 
 def _read_aproj_voxel_grids(aproj_path: Path) -> list[dict[str, Any]]:
@@ -731,6 +1032,115 @@ class Grid2DData:
                 g.add_data(payload)
         return out
 
+    def to_xarray(self):
+        """Convert 2D geophysical grid into an xarray.Dataset with (y, x) cell-center coordinates.
+
+        From the returned Dataset, call ``.to_netcdf('grid.nc')`` or ``.to_zarr('grid.zarr')`` directly.
+        """
+        xr = _require_xarray()
+        nx, ny = self.shape
+        dx, dy = self.spacing
+        xll, yll, z0 = self.origin
+        x_centers = xll + (np.arange(nx, dtype=np.float64) + 0.5) * dx
+        # Row 0 is North (top-down), flip to South-to-North ascending y for CF/xarray convention
+        y_centers = yll + (np.arange(ny, dtype=np.float64) + 0.5) * dy
+        data_vars = {
+            bname: (("y", "x"), arr[::-1, :].copy())
+            for bname, arr in self.bands.items()
+        }
+        return xr.Dataset(
+            data_vars=data_vars,
+            coords={"y": ("y", y_centers), "x": ("x", x_centers)},
+            attrs={
+                "name": self.name,
+                "elevation": float(z0),
+                "dx": float(dx),
+                "dy": float(dy),
+                "rotation_deg": float(self.rotation_deg),
+                "source_format": "Leapfrog TwoDGridBlock",
+            },
+        )
+
+    def to_netcdf(self, out_nc: str | Path, engine: str | None = None) -> Path:
+        """Write 2D geophysical grid to a CF-style NetCDF (.nc) file via xarray."""
+        out = Path(out_nc)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        kwargs = {"engine": engine} if engine else {}
+        self.to_xarray().to_netcdf(out, **kwargs)
+        return out
+
+    def to_zarr(self, out_zarr: str | Path, mode: str = "w") -> Path:
+        """Write 2D geophysical grid to a cloud-native Zarr store (.zarr) via xarray."""
+        out = Path(out_zarr)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.to_xarray().to_zarr(out, mode=mode)
+        return out
+
+    def to_ascii_grid(self, out_dir: str | Path, nodata: float = -9999.0) -> list[Path]:
+        """Export each band to an Esri ASCII Grid (.asc) file (zero external dependencies).
+
+        Readable directly in QGIS, ArcGIS, GDAL, Surfer, and Oasis montaj.
+        """
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        nx, ny = self.shape
+        dx, dy = self.spacing
+        xll, yll, _ = self.origin
+        written: list[Path] = []
+        for bname, arr in self.bands.items():
+            slug = lf_probe._sanitize_filename(f"{self.name}_{bname}")
+            fp = out_p / f"{slug}.asc"
+            data = np.where(np.isfinite(arr), arr, nodata)
+            hdr_lines = [
+                f"ncols         {nx}",
+                f"nrows         {ny}",
+                f"xllcorner     {xll:.6f}",
+                f"yllcorner     {yll:.6f}",
+            ]
+            if abs(dx - dy) < 1e-6:
+                hdr_lines.append(f"cellsize      {dx:.6f}")
+            else:
+                hdr_lines.append(f"dx            {dx:.6f}")
+                hdr_lines.append(f"dy            {dy:.6f}")
+            hdr_lines.append(f"NODATA_value  {nodata}")
+            with fp.open("w", encoding="utf-8") as f:
+                f.write("\n".join(hdr_lines) + "\n")
+                np.savetxt(f, data, fmt="%.6g")
+            written.append(fp)
+        return written
+
+    def to_geotiff(self, out_tif: str | Path, crs: str | None = None) -> Path:
+        """Export all bands to a multi-band GeoTIFF (.tif) using rasterio (optional dependency)."""
+        try:
+            import rasterio
+            from rasterio.transform import from_origin
+        except ImportError as exc:
+            raise ImportError("rasterio is required for GeoTIFF export. Install with: pip install rasterio") from exc
+        out = Path(out_tif)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        nx, ny = self.shape
+        dx, dy = self.spacing
+        xll, yll, _ = self.origin
+        y_north = yll + ny * dy
+        transform = from_origin(xll, y_north, dx, dy)
+        band_names = list(self.bands.keys())
+        with rasterio.open(
+            out,
+            "w",
+            driver="GTiff",
+            height=ny,
+            width=nx,
+            count=len(band_names),
+            dtype="float32",
+            crs=crs,
+            transform=transform,
+            nodata=np.nan,
+        ) as dst:
+            for idx, bname in enumerate(band_names, start=1):
+                dst.write(self.bands[bname].astype(np.float32), idx)
+                dst.set_band_description(idx, bname)
+        return out
+
 
 def _read_aproj_2d_grids(aproj_path: Path) -> list[Grid2DData]:
     """Read TwoDGridBlock + TwoDGridValuesBlock 2D geophysical grids from .aproj."""
@@ -934,6 +1344,80 @@ def _require_pyvista():
         raise ImportError(
             "PyVista is required for in-memory PyVista conversion. Install with: pip install pyvista"
         ) from exc
+
+
+def _require_xarray():
+    try:
+        import xarray as xr
+        return xr
+    except ImportError as exc:
+        raise ImportError(
+            "xarray is required for NetCDF / Zarr / Dataset export. Install with: pip install xarray h5netcdf zarr"
+        ) from exc
+
+
+def voxel_grid_to_xarray(grid_dict: dict[str, Any]):
+    """Convert a regular 3D ExternalGocadGridBlock dict into an xarray.Dataset with (z, y, x) coords."""
+    xr = _require_xarray()
+    reg = grid_dict.get("regular")
+    if reg is None:
+        raise ValueError(f"Voxel grid {grid_dict.get('name')!r} is irregular/rotated; cannot build rectilinear xarray.Dataset")
+    nx, ny, nz = reg["shape"]
+    dx, dy, dz = reg["spacing"]
+    ox, oy, oz = reg["origin"]
+    x_c = ox + (np.arange(nx, dtype=np.float64) + 0.5) * dx
+    y_c = oy + (np.arange(ny, dtype=np.float64) + 0.5) * dy
+    z_c = oz + (np.arange(nz, dtype=np.float64) + 0.5) * dz
+    data_vars = {}
+    for k, arr in grid_dict["cell_data"].items():
+        # Leapfrog centroids are Fortran (nx, ny, nz) -> transpose to CF-friendly (z, y, x)
+        cube = np.asarray(arr).reshape((nx, ny, nz), order="F").transpose(2, 1, 0).copy()
+        data_vars[k] = (("z", "y", "x"), cube)
+    return xr.Dataset(
+        data_vars=data_vars,
+        coords={"z": ("z", z_c), "y": ("y", y_c), "x": ("x", x_c)},
+        attrs={
+            "name": grid_dict["name"],
+            "dx": float(dx),
+            "dy": float(dy),
+            "dz": float(dz),
+            "source_format": "Leapfrog ExternalGocadGridBlock",
+        },
+    )
+
+
+def fastrbf_to_xarray(
+    lfdata_path: str | Path,
+    shape: tuple[int, int, int] = (30, 30, 20),
+    bounds: tuple[float, float, float, float, float, float] | None = None,
+    scalar_name: str = "FastRBF",
+):
+    """Evaluate a FastRBF.objects.Solution3 (.lfdata) directly onto a 3D xarray.Dataset (z, y, x)."""
+    xr = _require_xarray()
+    p = Path(lfdata_path)
+    _, _, obj = lf_probe._load_lfdata_file(p)
+    if not (isinstance(obj, lf_probe._InertObj) and obj._name == "Solution3" and isinstance(obj.state, dict)):
+        raise ValueError(f"{p.name}: expected FastRBF.objects.Solution3")
+    st = obj.state
+    if bounds is None:
+        dmin = lf_probe._extract_array_from_lfdata_node(st["datamin"]).astype(np.float64)
+        dmax = lf_probe._extract_array_from_lfdata_node(st["datamax"]).astype(np.float64)
+        xmin, ymin, zmin = dmin
+        xmax, ymax, zmax = dmax
+    else:
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    nx, ny, nz = shape
+    xs = np.linspace(xmin, xmax, nx)
+    ys = np.linspace(ymin, ymax, ny)
+    zs = np.linspace(zmin, zmax, nz)
+    Z, Y, X = np.meshgrid(zs, ys, xs, indexing="ij")
+    pts = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
+    vals = lf_probe.eval_fastrbf_solution3(p, pts).reshape((nz, ny, nx))
+    return xr.Dataset(
+        data_vars={scalar_name: (("z", "y", "x"), vals)},
+        coords={"z": ("z", zs), "y": ("y", ys), "x": ("x", xs)},
+        attrs={"source_format": "Leapfrog FastRBF Solution3", "basicfunc": str(st.get("basicfunc", ""))},
+    )
 
 
 def _native_array(arr) -> np.ndarray:

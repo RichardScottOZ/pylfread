@@ -97,6 +97,13 @@ def test_dixie_aproj_v2_and_v3_plus_fastrbf(dixie_root: Path, tmp_path: Path):
     with geoh5py.Workspace(g5) as ws:
         assert len(ws.objects) == 88  # 25 surfaces + 63 drillholes
 
+    # 3D desurveyed drillholes -> PyVista & VTK
+    dh_pv = n_proj.drillholes_to_pyvista()
+    assert dh_pv.n_points > 30000
+    assert "temp_c" in dh_pv.point_data
+    vtp_dh = n_proj.drillholes_to_vtk(tmp_path / "nd_dh.vtp")
+    assert vtp_dh.exists()
+
     assert scan_unseen(n_proj.path)["unseen"] == {}
 
 
@@ -200,6 +207,16 @@ def test_optional_sandstone_pickle_plus_arrays_and_voxel_grid(tmp_path: Path):
         assert bms[0].shape == (52, 88, 52)
         assert len(g2s) == 3
 
+    # xarray 3D voxel grid + 2D grid NetCDF export
+    xr = pytest.importorskip("xarray")
+    xr_vox = proj.voxel_grids_to_xarray()
+    assert len(xr_vox) == 1
+    assert xr_vox[0]["VPmg_density"].shape == (52, 88, 52)
+    nc_vox = tmp_path / "vpmg.nc"
+    xr_vox[0].to_netcdf(nc_vox)
+    with xr.open_dataset(nc_vox) as ds_r:
+        assert ds_r["VPmg_susceptibility"].shape == (52, 88, 52)
+
 
 def test_optional_fryer_guyot_subblocked_model(tmp_path: Path):
     ap = UNPACKED / "fryer_guyot/project/Fryer_Guyot_30/Fryer_Guyot_30.aproj"
@@ -236,3 +253,13 @@ def test_optional_fryer_guyot_subblocked_model(tmp_path: Path):
     with geoh5py.Workspace(g5, mode="r") as ws:
         assert len(ws.objects) == 1
         assert ws.objects[0].n_vertices == 77532
+
+    # Verify Legends (EditableLegendBlock id_to_key) and 256 angled drillholes
+    legs = proj.legends()
+    assert "Lithologies" in legs
+    assert legs["Lithologies"][2]["name"] == "Crust"
+    assert legs["Lithologies"][4]["name"] == "Substrate"
+    assert legs["Lithologies"][1]["name"] == "Unknown"
+    dh_fg = proj.drillholes_to_pyvista(use_z_on_terrain=True)
+    assert dh_fg.n_cells == 512
+    assert "co" in dh_fg.cell_data

@@ -15,4 +15,7 @@ dependencies:
       - geoh5py
       - tables
       - h5py
+      - xarray
+      - h5netcdf
+      - zarr
       - pytest
