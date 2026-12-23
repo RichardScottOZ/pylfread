@@ -206,4 +206,5 @@ See [FORMATS.md](FORMATS.md) for the verified byte-level format specifications a
 - [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) — Surpac binary `.dtm` / `.str` format notes & tooling
 - [`matthew-nimmo/mining-ds-toolkit`](https://github.com/matthew-nimmo/mining-ds-toolkit) — Datamine binary `.dm` converter ([Python conversion fork](https://github.com/RichardScottOZ/mining-ds-toolkit))
 - [`ObjectivitySRC/PVGPlugins`](https://github.com/ObjectivitySRC/PVGPlugins) — Legacy C++ Datamine `.dm` reader (`DataMineReader`)
+- [`pyvnread`](https://github.com/RichardScottOZ/pyvnread) — Clean-room reader for Maptek Vulcan formats (`.00t`, `.bmf`, `.isis`, `.dgd.isis`, `.arch_d`, `vulZ`)
 - [`jcapriot/pygdb`](https://github.com/jcapriot/pygdb) — Clean-room Geosoft `.gdb` / `.grd` reader in Rust & Python ([HTTP-206 remote-scan fork](https://github.com/RichardScottOZ/pygdb))
