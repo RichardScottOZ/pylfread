@@ -202,6 +202,7 @@ See [FORMATS.md](FORMATS.md) for the verified byte-level format specifications a
 
 - [`pymmread`](https://github.com/RichardScottOZ/pymmread) — Clean-room reader for Micromine formats (`.TRIDB`, `.TDB`, `.DHDB`, `.DAT`, `.GRD`)
 - [`pysrread`](https://github.com/RichardScottOZ/pysrread) — Clean-room reader for GEOVIA Surpac formats (`.str`, `.dtm`, `.mdl` v3.0 & v4.0)
+- [`pygocad`](https://github.com/RichardScottOZ/pygocad) — Pure-Python reader & open-format converter for GOCAD formats (`.ts`, `.vo`, `.sg`, `.vs`, `.pl`)
 - [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) — Surpac binary `.dtm` / `.str` format notes & tooling
 - [`matthew-nimmo/mining-ds-toolkit`](https://github.com/matthew-nimmo/mining-ds-toolkit) — Datamine binary `.dm` converter ([Python conversion fork](https://github.com/RichardScottOZ/mining-ds-toolkit))
 - [`ObjectivitySRC/PVGPlugins`](https://github.com/ObjectivitySRC/PVGPlugins) — Legacy C++ Datamine `.dm` reader (`DataMineReader`)
